@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
 import { RequestUserService } from '../common/request-user.service';
 import { JobBoardService } from './job-board.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 // /v1/job-board: drivers browse and ask for loads; the customer (or operations) picks a driver.
 @Controller('job-board')
@@ -25,6 +26,7 @@ export class JobBoardController {
     return this.jobBoard.listForDriver(user.sub, near);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.jobBoardRequest)
   @Post(':shipmentId/request')
   async request(
     @Param('shipmentId') shipmentId: string,

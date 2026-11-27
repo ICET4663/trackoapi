@@ -3,6 +3,7 @@ import { ShipmentStatus } from '@prisma/client';
 import { RequestUserService } from '../common/request-user.service';
 import { PaymentReconciliationService } from '../integrations/payment-reconciliation.service';
 import { OperationsService } from './operations.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller('operations')
 export class OperationsController {
@@ -88,6 +89,7 @@ export class OperationsController {
     return this.operations.progressTrip(id, body, user);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.dispute)
   @Post('disputes')
   async createDispute(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, 'CUSTOMER');
@@ -104,6 +106,7 @@ export class OperationsController {
     return this.operations.resolveDispute(id, body, user);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.supportRequest)
   @Post('support/tickets')
   async createSupportTicket(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, 'CUSTOMER');

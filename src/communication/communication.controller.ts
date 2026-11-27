@@ -6,6 +6,7 @@ import { RegisterPushTokenDto } from './dto/register-push-token.dto';
 import { SendMessageDto } from './dto/send-message.dto';
 import { TranscribeVoiceDto } from './dto/transcribe-voice.dto';
 import { TypingStatusDto } from './dto/typing-status.dto';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller()
 export class CommunicationController {
@@ -49,6 +50,7 @@ export class CommunicationController {
     return this.communicationService.listMessages(conversationId, user);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.chatMessage)
   @Post('conversations/:conversationId/messages')
   async sendMessage(
     @Param('conversationId') conversationId: string,
@@ -69,6 +71,7 @@ export class CommunicationController {
     return this.communicationService.updateTypingStatus(conversationId, user.sub, dto);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.voiceTranscription)
   @Post('voice/transcriptions')
   async transcribeVoiceNote(@Body() dto: TranscribeVoiceDto, @Headers('authorization') authorization?: string) {
     await this.requestUser.fromAuthorizationHeader(authorization);
@@ -81,12 +84,14 @@ export class CommunicationController {
     return this.communicationService.registerPushToken(user.sub, dto.token, dto.platform, dto.deviceId);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.mediaUpload)
   @Post('media/upload')
   async uploadMedia(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization);
     return this.communicationService.uploadMedia(body, user.sub);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.mediaUpload)
   @Post('media')
   async uploadMediaAlias(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization);

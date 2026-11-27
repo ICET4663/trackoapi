@@ -5,6 +5,7 @@ import { AuthModule } from './auth/auth.module';
 import { CommunicationModule } from './communication/communication.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { UserRateLimitGuard } from './common/guards/user-rate-limit.guard';
 import { DeploymentConfigModule } from './config/deployment-config.module';
 import { DataModule } from './data/data.module';
 import { DemoBootstrapController } from './demo-bootstrap.controller';
@@ -47,6 +48,8 @@ import { UsersModule } from './users/users.module';
   providers: [
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
+    // After the two above: needs the signed-in user.
+    { provide: APP_GUARD, useClass: UserRateLimitGuard },
   ],
 })
 export class AppModule {}

@@ -6,6 +6,7 @@ import { KycProviderService } from './kyc-provider.service';
 import { MapsProviderService } from './maps-provider.service';
 import { PaymentProviderService } from './payment-provider.service';
 import { TranslationProviderService } from './translation-provider.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller()
 export class IntegrationsController {
@@ -55,6 +56,7 @@ export class IntegrationsController {
     }, user.sub);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.paymentStart)
   @Post('payments/escrow/initialize')
   async initializeEscrow(
     @Body()
@@ -96,6 +98,7 @@ export class IntegrationsController {
     return this.paymentProvider.recordWebhook(provider, event, body, paystackSignature, request?.rawBody);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.kycSubmission)
   @Post('kyc/provider/initiate')
   async initiateKyc(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization);

@@ -4,6 +4,7 @@ import { RequestUserService } from '../common/request-user.service';
 import { CreateShipmentDto } from './dto/create-shipment.dto';
 import { UpdateShipmentStatusDto } from './dto/update-shipment-status.dto';
 import { ShipmentsService } from './shipments.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller('shipments')
 export class ShipmentsController {
@@ -12,6 +13,7 @@ export class ShipmentsController {
     private readonly requestUser: RequestUserService,
   ) {}
 
+  @UserRateLimit(USER_RATE_LIMITS.shipmentCreate)
   @Post()
   async create(@Body() dto: CreateShipmentDto, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, 'CUSTOMER');
@@ -162,6 +164,7 @@ export class ShipmentsController {
     return this.shipmentsService.releaseEscrow(id, user.role, body.note);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.dispute)
   @Post(':id/escrow/dispute')
   async disputeEscrow(
     @Param('id') id: string,

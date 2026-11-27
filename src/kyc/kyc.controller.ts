@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Headers, Param, Post } from '@nestjs/common';
 import { RequestUserService } from '../common/request-user.service';
 import { KycService } from './kyc.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller()
 export class KycController {
@@ -15,12 +16,14 @@ export class KycController {
     return this.kycService.myKyc(user.sub);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.kycSubmission)
   @Post('kyc')
   async submit(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, 'CUSTOMER');
     return this.kycService.submit(body, user.sub, user.role);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.documentUpload)
   @Post('kyc/documents')
   async attachDocument(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, 'CUSTOMER');

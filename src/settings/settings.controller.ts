@@ -3,6 +3,7 @@ import { UserRole } from '@prisma/client';
 import { RequestUserService } from '../common/request-user.service';
 import { ShipmentsService } from '../shipments/shipments.service';
 import { SettingsService } from './settings.service';
+import { USER_RATE_LIMITS, UserRateLimit } from '../common/decorators/user-rate-limit.decorator';
 
 @Controller()
 export class SettingsController {
@@ -87,6 +88,7 @@ export class SettingsController {
     return this.settingsService.vehicleDocuments(vehicleId, owner.sub);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.documentUpload)
   @Post('owner/vehicles/:vehicleId/documents/:type/upload-request')
   async uploadVehicleDocument(
     @Param('vehicleId') vehicleId: string,
@@ -251,6 +253,7 @@ export class SettingsController {
     return { saved: true };
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.supportRequest)
   @Post('support/contact')
   async createSupportContact(@Body() body: { channel?: string; role?: string; topic?: string; message?: string; shipmentId?: string }, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, (body.role as UserRole) ?? 'CUSTOMER');
@@ -440,6 +443,7 @@ export class SettingsController {
     return this.settingsService.driverDocument(id, user.sub);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.documentUpload)
   @Post('driver/documents/:id/upload-request')
   async createDocumentUpload(
     @Param('id') id: string,
