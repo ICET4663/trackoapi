@@ -10,6 +10,7 @@
 //   SIM_SHIPMENT_ID=<funded shipment id> npm run check:journey
 
 const { assertTestPayments } = require('./lib/test-payments-guard');
+const { fetchWithRetry } = require('./lib/retry-fetch');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
 const SHIPMENT_ID = process.env.SIM_SHIPMENT_ID?.trim();
@@ -25,7 +26,7 @@ function check(name, ok, detail = '') {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetchWithRetry(`${API_BASE_URL}${path}`, {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',

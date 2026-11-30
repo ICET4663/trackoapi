@@ -12,6 +12,8 @@
 // The shipment must be in a live status (DRIVER_EN_ROUTE ... ARRIVED_DESTINATION) with
 // the driver's assignment ACCEPTED.
 
+const { fetchWithRetry } = require('./lib/retry-fetch');
+
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
 const SHIPMENT_ID = process.env.SIM_SHIPMENT_ID?.trim();
 const STEPS = Math.max(2, Number(process.env.SIM_STEPS) || 12);
@@ -29,7 +31,7 @@ function check(name, ok, detail = '') {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetchWithRetry(`${API_BASE_URL}${path}`, {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',

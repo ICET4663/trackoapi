@@ -22,6 +22,7 @@
 const { spawnSync } = require('child_process');
 const path = require('path');
 const { assertTestPayments } = require('./lib/test-payments-guard');
+const { fetchWithRetry } = require('./lib/retry-fetch');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
 const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
@@ -41,7 +42,7 @@ function check(name, ok, detail = '') {
 }
 
 async function request(urlPath, options = {}) {
-  const response = await fetch(`${API_BASE_URL}${urlPath}`, {
+  const response = await fetchWithRetry(`${API_BASE_URL}${urlPath}`, {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',
