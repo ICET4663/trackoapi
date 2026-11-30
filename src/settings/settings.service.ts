@@ -27,15 +27,18 @@ import {
 import { DEFAULT_JOB_BOARD_PRICE_RANGE_PERCENT, JOB_BOARD_PRICE_RANGE_KEY, MAX_JOB_BOARD_PRICE_RANGE_PERCENT } from '../shipments/job-board-price';
 
 type Role = 'CUSTOMER' | 'DRIVER' | 'TRUCK_OWNER' | 'DISPATCHER' | 'ADMIN';
-type PreferenceKey =
-  | 'shipmentStatusUpdates'
-  | 'liveTrackingAlerts'
-  | 'driverOffers'
-  | 'escrowPayments'
-  | 'receipts'
-  | 'push'
-  | 'sms'
-  | 'email';
+const PREFERENCE_KEYS = [
+  'shipmentStatusUpdates',
+  'liveTrackingAlerts',
+  'driverOffers',
+  'escrowPayments',
+  'receipts',
+  'push',
+  'sms',
+  'email',
+] as const;
+type PreferenceKey = (typeof PREFERENCE_KEYS)[number];
+const PAYOUT_SCHEDULES = ['daily', 'weekly', 'biweekly', 'monthly'];
 
 type SavedAddressRecord = {
   id: string;
@@ -492,8 +495,13 @@ export class SettingsService {
     }
   }
 
-  async updateNotificationPreference(userId: string, role: Role, input: { key?: PreferenceKey; value?: boolean }) {
+  async updateNotificationPreference(userId: string, role: Role, input: { key?: unknown; value?: unknown }) {
     if (!input.key) throw new BadRequestException('A preference key is required.');
+    // Any text used to be saved as a key, one row per key, with no limit.
+    if (typeof input.key !== 'string' || !(PREFERENCE_KEYS as readonly string[]).includes(input.key)) {
+      throw new BadRequestException(`Preference must be one of: ${PREFERENCE_KEYS.join(', ')}.`);
+    }
+    if (typeof input.value !== 'boolean') throw new BadRequestException('A preference is on (true) or off (false).');
     try {
       await this.prisma.$executeRawUnsafe(
         `insert into "NotificationPreference" ("id", "userId", "role", "key", "value", "updatedAt")
@@ -802,7 +810,7 @@ export class SettingsService {
   }
 
   async resolveSupportTicket(id: string, actorId: string, input: { resolution?: string }) {
-    const resolution = String(input.resolution ?? 'Resolved by Trako support.');
+    const resolution = optionalText(input.resolution, { label: 'Resolution', max: 2000 }) ?? 'Resolved by Trako support.';
     try {
       const rows = await this.prisma.$queryRawUnsafe<SupportTicketRow[]>(
         `update "SupportTicket"
@@ -1081,7 +1089,7 @@ export class SettingsService {
 
     const bankCode = String(input.bankCode ?? '').trim();
     const accountNumber = String(input.accountNumber ?? '').trim();
-    if (!bankCode || accountNumber.length < 10) {
+    if (!/^[0-9A-Za-z-]{2,20}$/.test(bankCode) || !/^\d{10}$/.test(accountNumber)) {
       throw new BadRequestException('A valid bank and 10-digit account number are required.');
     }
 
@@ -2760,7 +2768,18 @@ export class SettingsService {
       nightDrivingCheckIns: boolean;
       emergencyContact: string | null;
     };
-    const next = { ...current, [key]: input.value };
+    // Boolean("false") is true, so a toggle sent as text used to turn the setting on.
+    let value: boolean | string | null;
+    if (key === 'emergencyContact') {
+      value = optionalText(input.value, { label: 'Emergency contact', max: 120 });
+    } else if (input.value === true || input.value === 'true') {
+      value = true;
+    } else if (input.value === false || input.value === 'false') {
+      value = false;
+    } else {
+      throw new BadRequestException('A safety setting is on (true) or off (false).');
+    }
+    const next = { ...current, [key]: value };
 
     try {
       await this.prisma.$executeRawUnsafe(
@@ -2893,9 +2912,22 @@ export class SettingsService {
     return this.toPlatformSetting(definition, row?.value);
   }
 
-  async updatePlatformSetting(key: string, value: string, actorId: string) {
+  async updatePlatformSetting(key: string, rawValue: unknown, actorId: string) {
     const definition = this.platformSettingCatalog.find((entry) => entry.key === key);
     if (!definition) throw new BadRequestException(`Unknown platform setting: ${key}`);
+    // A number or true/false sent as JSON used to fail on value.trim() with a 500.
+    if (typeof rawValue !== 'string' && typeof rawValue !== 'number' && typeof rawValue !== 'boolean') {
+      throw new BadRequestException(`Enter a value for ${definition.title.toLowerCase()}.`);
+    }
+    let value = String(rawValue);
+    if (definition.type === 'text') {
+      const max = 'multiline' in definition && definition.multiline ? 2000 : 200;
+      if (value.length > max) throw new BadRequestException(`${definition.title} must be ${max.toLocaleString('en-US')} characters or fewer.`);
+    }
+    if (definition.key === 'payout') {
+      value = value.trim().toLowerCase();
+      if (!PAYOUT_SCHEDULES.includes(value)) throw new BadRequestException(`Payout schedule must be one of: ${PAYOUT_SCHEDULES.join(', ')}.`);
+    }
     if (definition.type === 'boolean' && value !== 'true' && value !== 'false') {
       throw new BadRequestException(`${definition.title} must be true or false.`);
     }

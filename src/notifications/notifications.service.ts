@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { internalError } from '../common/input-rules';
+import { internalError, optionalText } from '../common/input-rules';
 import { UserRole } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -335,10 +335,12 @@ export class NotificationsService {
     return { markedRead: true, updatedAt: new Date().toISOString() };
   }
 
-  async registerPushToken(userId: string, token: string, platform?: string, deviceId?: string) {
-    if (!/^(Expo|Exponent)PushToken\[[^\]]+\]$/.test(token)) {
+  async registerPushToken(userId: string, token: unknown, platform?: unknown, deviceId?: unknown) {
+    if (typeof token !== 'string' || token.length > 200 || !/^(Expo|Exponent)PushToken\[[^\]]+\]$/.test(token)) {
       throw new BadRequestException('A valid Expo push token is required.');
     }
+    const savedPlatform = optionalText(platform, { label: 'Platform', max: 20 });
+    const savedDeviceId = optionalText(deviceId, { label: 'Device id', max: 200 });
     try {
       await this.prisma.$queryRawUnsafe(
         `with reassigned as (
@@ -354,8 +356,8 @@ export class NotificationsService {
         `push_${randomUUID().replace(/-/g, '')}`,
         userId.startsWith('preview-') ? 'preview-customer' : userId,
         token,
-        platform ?? null,
-        deviceId ?? null,
+        savedPlatform,
+        savedDeviceId,
       );
     } catch (error) {
       // A push token that silently failed to save meant this device would never receive
@@ -373,8 +375,8 @@ export class NotificationsService {
     };
   }
 
-  async unregisterPushToken(userId: string, token: string) {
-    if (!token) return { unregistered: false };
+  async unregisterPushToken(userId: string, token: unknown) {
+    if (typeof token !== 'string' || !token || token.length > 200) return { unregistered: false };
     try {
       await this.prisma.$queryRawUnsafe(
         'delete from "PushToken" where "userId" = $1 and "token" = $2',

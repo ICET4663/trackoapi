@@ -213,7 +213,9 @@ export class SettingsController {
   @Get('settings/notification-preferences')
   async notificationPreferences(@Query('role') role = 'CUSTOMER', @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization, role as UserRole);
-    return this.settingsService.notificationPreferences(user.sub, role as UserRole);
+    // Always the signed-in role: a role sent by the caller could be any text (a 500 from the
+    // database cast) or another role's preferences.
+    return this.settingsService.notificationPreferences(user.sub, user.role);
   }
 
   @Patch('settings/notification-preferences')
@@ -221,9 +223,8 @@ export class SettingsController {
     @Body() body: { role?: UserRole; key?: never; value?: boolean },
     @Headers('authorization') authorization?: string,
   ) {
-    const role = body.role ?? 'CUSTOMER';
-    const user = await this.requestUser.fromAuthorizationHeader(authorization, role);
-    return this.settingsService.updateNotificationPreference(user.sub, role, body);
+    const user = await this.requestUser.fromAuthorizationHeader(authorization, body.role ?? 'CUSTOMER');
+    return this.settingsService.updateNotificationPreference(user.sub, user.role, body);
   }
 
   // Drives which language incoming message translations target for this user (see
@@ -507,7 +508,7 @@ export class SettingsController {
   }
 
   @Patch('admin/platform-settings/:key')
-  async updatePlatformSetting(@Param('key') key: string, @Body() body: { value?: string }, @Headers('authorization') authorization?: string) {
+  async updatePlatformSetting(@Param('key') key: string, @Body() body: { value?: unknown }, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.requireRole(authorization, ['ADMIN']);
     if (body.value === undefined) throw new BadRequestException('A value is required.');
     return this.settingsService.updatePlatformSetting(key, body.value, user.sub);

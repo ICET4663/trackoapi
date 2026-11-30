@@ -1329,7 +1329,7 @@ describe('SettingsService admin/dashboard/preference reads and writes never fake
   it('updateNotificationPreference() throws instead of echoing back the requested value when the write fails', async () => {
     const service = buildService({ $executeRawUnsafe: jest.fn().mockRejectedValue(new Error('connection reset')) });
 
-    await expect(service.updateNotificationPreference('user-1', 'CUSTOMER', { key: 'smsAlerts' as never, value: false }))
+    await expect(service.updateNotificationPreference('user-1', 'CUSTOMER', { key: 'sms', value: false }))
       .rejects.toBeInstanceOf(InternalServerErrorException);
   });
 

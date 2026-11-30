@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, InternalServerErrorException, NotFoundException, UnauthorizedException } from '@nestjs/common';
-import { internalError } from '../common/input-rules';
+import { internalError, optionalText } from '../common/input-rules';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { OtpPurpose, Prisma, UserRole } from '@prisma/client';
@@ -251,9 +251,10 @@ export class AuthService {
     actorId: string,
     input: { fullName?: string; email?: string; phone?: string; role?: string },
   ) {
-    const fullName = input.fullName?.trim();
-    const email = input.email?.trim().toLowerCase();
-    const phone = input.phone?.trim();
+    // A number or object here used to fail on .trim() with a 500; lengths match sign-up.
+    const fullName = optionalText(input.fullName, { label: 'Full name', max: 120 }) ?? undefined;
+    const email = optionalText(input.email, { label: 'Email', max: 254 })?.toLowerCase();
+    const phone = optionalText(input.phone, { label: 'Phone number', max: 32 }) ?? undefined;
     const role = String(input.role ?? '').toUpperCase() as UserRole;
 
     if (!fullName || fullName.length < 2) throw new BadRequestException('A full name is required.');
