@@ -2654,6 +2654,11 @@ export class SettingsService {
       throw new BadRequestException('Only KYC-verified active drivers can be assigned to a truck.');
     }
     if (vehicle.assignedDriverId === driverId) throw new BadRequestException(`This driver already drives ${vehicle.plateNumber}.`);
+    // 3 Dec: accepting an invite to a truck with a driver replaced them without a word, even
+    // mid-load. The owner takes the current driver off first (refused during a load), then invites.
+    if (vehicle.assignedDriverId) {
+      throw new BadRequestException(`${vehicle.plateNumber} already has a driver. Remove them from the truck first, then invite another driver.`);
+    }
 
     await this.ensureFleetInvites();
     const open = await this.openFleetInvite(vehicleId, driverId);
@@ -2740,7 +2745,7 @@ export class SettingsService {
     );
     if (!invite) throw new NotFoundException('This invite is no longer open.');
     const [vehicle, driverName] = await Promise.all([
-      this.prisma.vehicle.findUnique({ where: { id: invite.vehicleId }, select: { plateNumber: true, ownerId: true, isActive: true } }),
+      this.prisma.vehicle.findUnique({ where: { id: invite.vehicleId }, select: { plateNumber: true, ownerId: true, isActive: true, assignedDriverId: true } }),
       this.displayName(driverId),
     ]);
     const plate = vehicle?.plateNumber ?? 'the truck';
@@ -2760,23 +2765,19 @@ export class SettingsService {
       await this.closeFleetInvite(invite.id, 'CANCELLED');
       throw new BadRequestException(`${plate} is no longer available to drive.`);
     }
-    // Re-checks the truck papers, the driver's verification and any live trip of theirs.
+    // The truck got a driver after the invite was sent (operations assigned one): accepting
+    // would replace them, so the invite closes instead.
+    if (vehicle.assignedDriverId && vehicle.assignedDriverId !== driverId) {
+      await this.closeFleetInvite(invite.id, 'CANCELLED');
+      throw new BadRequestException(`${plate} has another driver now, so this invite has closed.`);
+    }
+    // Re-checks the truck papers, the driver's verification and any live trip of theirs, and
+    // closes the truck's other open invites.
     const assigned = await this.assignDriverToVehicleInternal(invite.vehicleId, driverId, 'The truck owner', {
       title: 'Truck invite accepted',
       body: `${driverName} accepted your invite and now drives ${plate}.`,
-    });
+    }, invite.id);
     await this.closeFleetInvite(invite.id, 'ACCEPTED');
-    // The truck has its driver: close the other open invites for it.
-    const others = await this.prisma.$queryRawUnsafe<Array<{ id: string; driverId: string }>>(
-      `update "FleetInvite" set "status" = 'CANCELLED', "respondedAt" = current_timestamp
-       where "vehicleId" = $1 and "status" = 'PENDING' returning "id", "driverId"`,
-      invite.vehicleId,
-    ).catch(() => []);
-    await Promise.all(others.map((other) => this.notifications.create({
-      userId: other.driverId, role: 'DRIVER', title: 'Truck invite closed',
-      body: `${plate} now has a driver, so this invite has closed.`,
-      tone: 'INFO', entity: 'FleetInvite', entityId: other.id, actionUrl: '/driver/trucks',
-    }).catch(() => null)));
     return { id: invite.id, status: 'ACCEPTED', vehicle: assigned };
   }
 
@@ -2897,6 +2898,7 @@ export class SettingsService {
     driverId: string,
     assignedBy: string,
     ownerNotice?: { title: string; body: string },
+    acceptedInviteId?: string,
   ) {
     const vehicle = await this.prisma.vehicle.findUnique({
       where: { id: vehicleId },
@@ -2925,6 +2927,16 @@ export class SettingsService {
       throw new BadRequestException(
         `This driver is committed to ${liveAssignment.shipment.reference}. Complete or withdraw that load before changing trucks.`,
       );
+    }
+
+    // 3 Dec: the truck's current driver is replaced only between loads, and is told. Before,
+    // they were overwritten silently, even while carrying a customer's load on this truck.
+    const replacedDriverId = vehicle.assignedDriverId && vehicle.assignedDriverId !== driverId ? vehicle.assignedDriverId : null;
+    if (replacedDriverId) {
+      const trip = await this.liveTruckTrip(vehicleId, replacedDriverId);
+      if (trip) {
+        throw new BadRequestException(`${vehicle.plateNumber} and its current driver are on ${trip.shipment.reference}. Change the driver after delivery.`);
+      }
     }
 
     // The trucks this driver leaves, so their owners can be told (they used to find out only
@@ -2965,9 +2977,34 @@ export class SettingsService {
         body: `${driverName} now drives another truck, so ${previous.plateNumber} has no driver.`,
         tone: 'WARNING', entity: 'Vehicle', entityId: previous.id, actionUrl: '/owner/drivers',
       }).catch(() => null)),
+      ...(replacedDriverId ? [this.notifications.create({
+        userId: replacedDriverId, role: 'DRIVER', title: 'Truck unassigned',
+        body: `You no longer drive ${updated.plateNumber}: ${assignedBy} gave it to another driver.`,
+        tone: 'WARNING', entity: 'Vehicle', entityId: updated.id, actionUrl: '/driver/trucks',
+      }).catch(() => null)] : []),
     ]);
+    // The truck has its driver: other open invites for it close, however it was assigned.
+    await this.closeOtherFleetInvites(vehicleId, updated.plateNumber, acceptedInviteId);
 
     return { id: updated.id, plateNumber: updated.plateNumber, assignedDriverId: updated.assignedDriverId };
+  }
+
+  private async closeOtherFleetInvites(vehicleId: string, plate: string, keepInviteId?: string) {
+    let others: Array<{ id: string; driverId: string }>;
+    try {
+      others = await this.prisma.$queryRawUnsafe<Array<{ id: string; driverId: string }>>(
+        `update "FleetInvite" set "status" = 'CANCELLED', "respondedAt" = current_timestamp
+         where "vehicleId" = $1 and "status" = 'PENDING' and "id" <> $2 returning "id", "driverId"`,
+        vehicleId, keepInviteId ?? '',
+      );
+    } catch {
+      return; // No invites table yet: nothing to close.
+    }
+    await Promise.all((others ?? []).map((other) => this.notifications.create({
+      userId: other.driverId, role: 'DRIVER', title: 'Truck invite closed',
+      body: `${plate} now has a driver, so this invite has closed.`,
+      tone: 'INFO', entity: 'FleetInvite', entityId: other.id, actionUrl: '/driver/trucks',
+    }).catch(() => null)));
   }
 
   async unassignDriverFromVehicle(vehicleId: string) {
