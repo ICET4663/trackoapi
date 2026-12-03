@@ -3,6 +3,7 @@ import { internalError, isUniqueClash, optionalText, requiredText } from '../com
 import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ShipmentsService } from '../shipments/shipments.service';
+import { parseCapacityKg, parseCapacityM3 } from '../common/truck-capacity';
 import { isReturnLoad, returnLoadDistanceKm } from '../shipments/return-load';
 
 export type DataCollection =
@@ -136,8 +137,13 @@ export class DataService {
             capacity: vehicle.capacityKg ? `${(vehicle.capacityKg / 1000).toFixed(1)}t` : 'Capacity pending',
             volumeCapacity: vehicle.capacityM3 ? `${vehicle.capacityM3.toFixed(1)}m³` : 'Volume pending',
             year: '—',
-            status: vehicle.assignedDriverId ? 'Assigned' : vehicle.isActive ? 'Available' : 'Maintenance',
+            // Raw values for the edit form; the labels above are for display.
+            capacityKg: vehicle.capacityKg,
+            capacityM3: vehicle.capacityM3,
+            isActive: vehicle.isActive,
+            status: !vehicle.isActive ? 'Out of service' : vehicle.assignedDriverId ? 'Assigned' : 'Available',
             base: vehicle.registrationState ?? 'Location pending',
+            assignedDriverId: vehicle.assignedDriverId,
             assignedDriver: vehicle.assignedDriver?.profile?.fullName ?? vehicle.assignedDriver?.email,
             documents: vehicle.documents.length >= 3 && vehicle.documents.every((document) => document.state === 'VERIFIED')
               ? 'Verified'
@@ -296,10 +302,10 @@ export class DataService {
           // shipment (matching treats a null capacityKg as 0), leaving the owner with a
           // truck that looks registered but can never receive work and no error telling
           // them why - reject bad input up front instead.
-          const capacityKg = this.parseCapacityKg(item.capacity);
+          const capacityKg = parseCapacityKg(item.capacity);
           if (!capacityKg) throw new BadRequestException('Enter a valid weight capacity, e.g. "30 tons" or "30000 kg".');
-          const capacityM3 = this.parseCapacityM3(item.volumeCapacity ?? item.capacityM3);
-          if (!capacityM3) throw new BadRequestException('Enter a valid body volume in cubic meters, e.g. "55".');
+          const capacityM3 = parseCapacityM3(item.volumeCapacity ?? item.capacityM3);
+          if (!capacityM3) throw new BadRequestException('Enter a valid body volume in cubic meters, e.g. "55" (up to 200).');
           const vehicle = await this.prisma.vehicle.create({
             data: {
               ownerId: userId,
@@ -731,30 +737,6 @@ export class DataService {
   private coordinates(latitude: number | null, longitude: number | null) {
     return latitude != null && longitude != null ? { latitude, longitude } : null;
   }
-
-  // Owners type free text like "30 tons" or "12000 kg" into the capacity field - pull
-  // the leading number out and assume tons unless "kg" is explicitly present.
-  private parseCapacityKg(input: unknown): number | null {
-    const raw = String(input ?? '').trim().toLowerCase();
-    const match = raw.match(/[\d.]+/);
-    if (!match) return null;
-    const value = Number(match[0]);
-    if (!Number.isFinite(value) || value <= 0) return null;
-    const kg = raw.includes('kg') ? Math.round(value) : Math.round(value * 1000);
-    // The heaviest road-legal Nigerian articulated combination is well under 100 tons -
-    // a value outside this range almost always means the owner typed a bare number
-    // meaning kg (e.g. "18000") that the tons-by-default heuristic above misread as
-    // 18000 tons, rather than a truck that actually exists.
-    return kg >= 300 && kg <= 100_000 ? kg : null;
-  }
-
-  private parseCapacityM3(input: unknown): number | null {
-    const match = String(input ?? '').trim().match(/[\d.]+/);
-    if (!match) return null;
-    const value = Number(match[0]);
-    return Number.isFinite(value) && value > 0 ? Number(value.toFixed(2)) : null;
-  }
-
 
   private ageLabel(date: Date) {
     const hours = Math.max(1, Math.round((Date.now() - date.getTime()) / 36e5));

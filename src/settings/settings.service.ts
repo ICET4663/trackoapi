@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
-import { internalError, koboAmount, mediaLink, optionalText, requiredText } from '../common/input-rules';
+import { internalError, isUniqueClash, koboAmount, mediaLink, optionalText, requiredText } from '../common/input-rules';
+import { parseCapacityKg, parseCapacityM3 } from '../common/truck-capacity';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, PayoutStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -2628,23 +2629,281 @@ export class SettingsService {
     }
   }
 
-  async assignDriverToVehicle(vehicleId: string, driverId: string) {
-    return this.assignDriverToVehicleInternal(vehicleId, driverId, 'Trako operations');
-  }
-
+  // 3 Dec: an owner used to assign any verified driver straight onto their truck - including a
+  // driver already driving another owner's truck, who was moved off it without being asked and
+  // without that owner being told. An owner now sends an invite; the driver accepts or declines
+  // it in the app (/driver/trucks), and only an accepted invite assigns the truck. Operations
+  // (admin/dispatcher) still assign directly through assignDriverToVehicle().
   async assignDriverToOwnedVehicle(vehicleId: string, driverId: string, ownerId: string) {
-    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { ownerId: true } });
-    if (!vehicle) throw new NotFoundException('Truck not found.');
-    if (vehicle.ownerId !== ownerId) throw new ForbiddenException('You can only assign drivers to trucks that belong to your fleet.');
-    return this.assignDriverToVehicleInternal(vehicleId, driverId, 'The truck owner');
+    return this.inviteDriverToOwnedVehicle(vehicleId, driverId, ownerId);
   }
 
-  private async assignDriverToVehicleInternal(vehicleId: string, driverId: string, assignedBy: string) {
+  async inviteDriverToOwnedVehicle(vehicleId: string, driverId: string, ownerId: string) {
     const vehicle = await this.prisma.vehicle.findUnique({
       where: { id: vehicleId },
       include: { documents: { select: { type: true, state: true, expires: true } } },
     });
     if (!vehicle) throw new NotFoundException('Truck not found.');
+    if (vehicle.ownerId !== ownerId) throw new ForbiddenException('You can only assign drivers to trucks that belong to your fleet.');
+    if (!vehicle.isActive) throw new BadRequestException(`${vehicle.plateNumber} is out of service. Put it back in service before inviting a driver.`);
+    if (!this.isVehicleDocumentsReady(vehicle.documents)) {
+      throw new BadRequestException('This truck cannot be assigned until registration, insurance, and roadworthiness documents are verified and current.');
+    }
+    const driver = await this.prisma.user.findUnique({ where: { id: driverId } });
+    if (!driver || driver.role !== 'DRIVER' || !driver.isActive || driver.verificationStatus !== 'VERIFIED') {
+      throw new BadRequestException('Only KYC-verified active drivers can be assigned to a truck.');
+    }
+    if (vehicle.assignedDriverId === driverId) throw new BadRequestException(`This driver already drives ${vehicle.plateNumber}.`);
+
+    await this.ensureFleetInvites();
+    const open = await this.openFleetInvite(vehicleId, driverId);
+    if (open) return this.fleetInviteResult(open.id, vehicle.plateNumber, driverId, true);
+
+    const id = `invite_${randomUUID().replace(/-/g, '')}`;
+    try {
+      await this.prisma.$executeRawUnsafe(
+        `insert into "FleetInvite" ("id", "vehicleId", "ownerId", "driverId") values ($1, $2, $3, $4)`,
+        id, vehicleId, ownerId, driverId,
+      );
+    } catch (error) {
+      // Two taps at once: the one-open-invite index refused the second; answer with the first.
+      const raced = await this.openFleetInvite(vehicleId, driverId);
+      if (raced) return this.fleetInviteResult(raced.id, vehicle.plateNumber, driverId, true);
+      throw internalError(`Could not send this invite.`, error);
+    }
+
+    const [ownerName, currentTruck] = await Promise.all([
+      this.displayName(ownerId),
+      this.prisma.vehicle.findFirst({ where: { assignedDriverId: driverId }, select: { plateNumber: true } }),
+    ]);
+    await this.notifications.create({
+      userId: driverId, role: 'DRIVER', title: 'Truck invite',
+      body: `${ownerName} invites you to drive ${vehicle.plateNumber} (${vehicle.type}).`
+        + (currentTruck ? ` Accepting moves you off ${currentTruck.plateNumber}.` : '')
+        + ' Accept or decline in My trucks.',
+      tone: 'INFO', entity: 'FleetInvite', entityId: id, actionUrl: '/driver/trucks',
+    }).catch(() => null);
+    await this.prisma.auditLog.create({
+      data: { actorId: ownerId, action: 'FLEET_INVITE_SENT', entity: 'Vehicle', entityId: vehicleId, metadata: this.toJson({ inviteId: id, driverId }) },
+    }).catch(() => null);
+    return this.fleetInviteResult(id, vehicle.plateNumber, driverId, false);
+  }
+
+  private fleetInviteResult(id: string, plateNumber: string, driverId: string, alreadyInvited: boolean) {
+    return {
+      id,
+      status: 'PENDING' as const,
+      plateNumber,
+      driverId,
+      alreadyInvited,
+      message: alreadyInvited
+        ? 'This driver already has an open invite for this truck.'
+        : 'Invite sent. The driver is assigned once they accept.',
+    };
+  }
+
+  async ownerFleetInvites(ownerId: string) {
+    await this.ensureFleetInvites();
+    return this.fleetInviteRows(`i."ownerId" = $1 and (i."status" = 'PENDING' or i."createdAt" > current_timestamp - interval '30 days')`, ownerId);
+  }
+
+  async cancelFleetInvite(inviteId: string, ownerId: string) {
+    await this.ensureFleetInvites();
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ id: string; driverId: string; vehicleId: string }>>(
+      `update "FleetInvite" set "status" = 'CANCELLED', "respondedAt" = current_timestamp
+       where "id" = $1 and "ownerId" = $2 and "status" = 'PENDING' returning "id", "driverId", "vehicleId"`,
+      inviteId, ownerId,
+    );
+    const invite = rows[0];
+    if (!invite) throw new NotFoundException('No open invite found.');
+    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: invite.vehicleId }, select: { plateNumber: true } });
+    await this.notifications.create({
+      userId: invite.driverId, role: 'DRIVER', title: 'Truck invite withdrawn',
+      body: `The owner withdrew the invite to drive ${vehicle?.plateNumber ?? 'their truck'}.`,
+      tone: 'INFO', entity: 'FleetInvite', entityId: invite.id, actionUrl: '/driver/trucks',
+    }).catch(() => null);
+    return { id: invite.id, status: 'CANCELLED' };
+  }
+
+  async driverFleetInvites(driverId: string) {
+    await this.ensureFleetInvites();
+    return this.fleetInviteRows(`i."driverId" = $1 and i."status" = 'PENDING'`, driverId);
+  }
+
+  async respondToFleetInvite(inviteId: string, driverId: string, decisionInput: string) {
+    const decision = String(decisionInput ?? '').toUpperCase();
+    if (decision !== 'ACCEPT' && decision !== 'DECLINE') throw new BadRequestException('Accept or decline the invite.');
+    await this.ensureFleetInvites();
+    const [invite] = await this.prisma.$queryRawUnsafe<Array<{ id: string; vehicleId: string; ownerId: string }>>(
+      `select "id", "vehicleId", "ownerId" from "FleetInvite" where "id" = $1 and "driverId" = $2 and "status" = 'PENDING' limit 1`,
+      inviteId, driverId,
+    );
+    if (!invite) throw new NotFoundException('This invite is no longer open.');
+    const [vehicle, driverName] = await Promise.all([
+      this.prisma.vehicle.findUnique({ where: { id: invite.vehicleId }, select: { plateNumber: true, ownerId: true, isActive: true } }),
+      this.displayName(driverId),
+    ]);
+    const plate = vehicle?.plateNumber ?? 'the truck';
+
+    if (decision === 'DECLINE') {
+      await this.closeFleetInvite(invite.id, 'DECLINED');
+      await this.notifications.create({
+        userId: invite.ownerId, title: 'Truck invite declined',
+        body: `${driverName} declined to drive ${plate}.`,
+        tone: 'INFO', entity: 'FleetInvite', entityId: invite.id, actionUrl: '/owner/drivers',
+      }).catch(() => null);
+      return { id: invite.id, status: 'DECLINED' };
+    }
+
+    // The truck may have changed hands or left service since the invite was sent.
+    if (!vehicle || vehicle.ownerId !== invite.ownerId || !vehicle.isActive) {
+      await this.closeFleetInvite(invite.id, 'CANCELLED');
+      throw new BadRequestException(`${plate} is no longer available to drive.`);
+    }
+    // Re-checks the truck papers, the driver's verification and any live trip of theirs.
+    const assigned = await this.assignDriverToVehicleInternal(invite.vehicleId, driverId, 'The truck owner', {
+      title: 'Truck invite accepted',
+      body: `${driverName} accepted your invite and now drives ${plate}.`,
+    });
+    await this.closeFleetInvite(invite.id, 'ACCEPTED');
+    // The truck has its driver: close the other open invites for it.
+    const others = await this.prisma.$queryRawUnsafe<Array<{ id: string; driverId: string }>>(
+      `update "FleetInvite" set "status" = 'CANCELLED', "respondedAt" = current_timestamp
+       where "vehicleId" = $1 and "status" = 'PENDING' returning "id", "driverId"`,
+      invite.vehicleId,
+    ).catch(() => []);
+    await Promise.all(others.map((other) => this.notifications.create({
+      userId: other.driverId, role: 'DRIVER', title: 'Truck invite closed',
+      body: `${plate} now has a driver, so this invite has closed.`,
+      tone: 'INFO', entity: 'FleetInvite', entityId: other.id, actionUrl: '/driver/trucks',
+    }).catch(() => null)));
+    return { id: invite.id, status: 'ACCEPTED', vehicle: assigned };
+  }
+
+  private async closeFleetInvite(inviteId: string, status: 'ACCEPTED' | 'DECLINED' | 'CANCELLED') {
+    await this.prisma.$executeRawUnsafe(
+      `update "FleetInvite" set "status" = $2, "respondedAt" = current_timestamp where "id" = $1 and "status" = 'PENDING'`,
+      inviteId, status,
+    );
+  }
+
+  private async openFleetInvite(vehicleId: string, driverId: string) {
+    const [row] = await this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+      `select "id" from "FleetInvite" where "vehicleId" = $1 and "driverId" = $2 and "status" = 'PENDING' limit 1`,
+      vehicleId, driverId,
+    );
+    return row ?? null;
+  }
+
+  private async fleetInviteRows(where: string, userId: string) {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{
+      id: string; status: string; createdAt: Date; respondedAt: Date | null;
+      vehicleId: string; plateNumber: string; type: string; capacityKg: number | null; capacityM3: number | null;
+      driverId: string; driverName: string | null; driverEmail: string;
+      ownerId: string; ownerName: string | null; ownerEmail: string;
+    }>>(
+      `select i."id", i."status", i."createdAt", i."respondedAt",
+              v."id" as "vehicleId", v."plateNumber", v."type", v."capacityKg", v."capacityM3",
+              d."id" as "driverId", dp."fullName" as "driverName", d."email" as "driverEmail",
+              o."id" as "ownerId", op."fullName" as "ownerName", o."email" as "ownerEmail"
+       from "FleetInvite" i
+       join "Vehicle" v on v."id" = i."vehicleId"
+       join "User" d on d."id" = i."driverId" left join "Profile" dp on dp."userId" = d."id"
+       join "User" o on o."id" = i."ownerId" left join "Profile" op on op."userId" = o."id"
+       where ${where}
+       order by i."createdAt" desc limit 100`,
+      userId,
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      createdAt: row.createdAt.toISOString(),
+      respondedAt: row.respondedAt?.toISOString() ?? null,
+      vehicleId: row.vehicleId,
+      plateNumber: row.plateNumber,
+      type: row.type,
+      capacity: row.capacityKg ? `${(row.capacityKg / 1000).toFixed(1)}t` : null,
+      volumeCapacity: row.capacityM3 ? `${Number(row.capacityM3).toFixed(1)}m³` : null,
+      driverId: row.driverId,
+      driverName: row.driverName ?? row.driverEmail,
+      ownerId: row.ownerId,
+      ownerName: row.ownerName ?? row.ownerEmail,
+    }));
+  }
+
+  private fleetInvitesReady?: Promise<void>;
+
+  // Created on first use, like the other newer tables (see CLAUDE.md). Pending invites older
+  // than 14 days are closed so a forgotten invite cannot assign a truck months later.
+  private async ensureFleetInvites() {
+    this.fleetInvitesReady ??= (async () => {
+      await this.prisma.$executeRawUnsafe(
+        `create table if not exists "FleetInvite" (
+           "id" text primary key,
+           "vehicleId" text not null references "Vehicle"("id") on delete cascade,
+           "ownerId" text not null references "User"("id") on delete cascade,
+           "driverId" text not null references "User"("id") on delete cascade,
+           "status" text not null default 'PENDING',
+           "createdAt" timestamp(3) not null default current_timestamp,
+           "respondedAt" timestamp(3)
+         )`,
+      );
+      // The API role bypasses RLS; with no policies, Supabase's public roles get nothing.
+      await this.prisma.$executeRawUnsafe('alter table "FleetInvite" enable row level security');
+      await this.prisma.$executeRawUnsafe(
+        `create unique index if not exists "FleetInvite_one_open_idx" on "FleetInvite"("vehicleId", "driverId") where "status" = 'PENDING'`,
+      );
+      await this.prisma.$executeRawUnsafe('create index if not exists "FleetInvite_driverId_status_idx" on "FleetInvite"("driverId", "status")');
+      await this.prisma.$executeRawUnsafe('create index if not exists "FleetInvite_ownerId_idx" on "FleetInvite"("ownerId")');
+    })().catch((error) => {
+      this.fleetInvitesReady = undefined;
+      throw internalError(`Could not open truck invites.`, error);
+    });
+    await this.fleetInvitesReady;
+    await this.prisma.$executeRawUnsafe(
+      `update "FleetInvite" set "status" = 'EXPIRED', "respondedAt" = current_timestamp
+       where "status" = 'PENDING' and "createdAt" < current_timestamp - interval '14 days'`,
+    ).catch(() => null);
+  }
+
+  private async displayName(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { profile: true } }).catch(() => null);
+    return user?.profile?.fullName ?? user?.email ?? 'A Trako user';
+  }
+
+  /**
+   * The open trip a truck is carrying, if any: an offered or accepted load on this truck, or on
+   * its current driver, that is not yet delivered. While one exists the customer's load depends on
+   * this truck and driver, so the owner cannot take the driver off, resize or remove the truck.
+   */
+  private async liveTruckTrip(vehicleId: string, driverId?: string | null) {
+    return this.prisma.driverAssignment.findFirst({
+      where: {
+        OR: [{ vehicleId }, ...(driverId ? [{ driverId }] : [])],
+        status: { in: ['OFFERED', 'ACCEPTED'] },
+        shipment: { status: { notIn: ['DELIVERED', 'COMPLETED', 'CANCELLED'] } },
+      },
+      select: { status: true, shipment: { select: { reference: true } } },
+      orderBy: { offeredAt: 'desc' },
+    });
+  }
+
+  async assignDriverToVehicle(vehicleId: string, driverId: string) {
+    return this.assignDriverToVehicleInternal(vehicleId, driverId, 'Trako operations');
+  }
+
+  private async assignDriverToVehicleInternal(
+    vehicleId: string,
+    driverId: string,
+    assignedBy: string,
+    ownerNotice?: { title: string; body: string },
+  ) {
+    const vehicle = await this.prisma.vehicle.findUnique({
+      where: { id: vehicleId },
+      include: { documents: { select: { type: true, state: true, expires: true } } },
+    });
+    if (!vehicle) throw new NotFoundException('Truck not found.');
+    if (vehicle.isActive === false) throw new BadRequestException(`${vehicle.plateNumber} is out of service.`);
     if (!this.isVehicleDocumentsReady(vehicle.documents)) {
       throw new BadRequestException('This truck cannot be assigned until registration, insurance, and roadworthiness documents are verified and current.');
     }
@@ -2668,6 +2927,13 @@ export class SettingsService {
       );
     }
 
+    // The trucks this driver leaves, so their owners can be told (they used to find out only
+    // when the truck stopped getting loads).
+    const leaving = await this.prisma.vehicle.findMany({
+      where: { assignedDriverId: driverId, id: { not: vehicleId } },
+      select: { id: true, plateNumber: true, ownerId: true },
+    });
+
     // A driver drives one truck at a time - clear any other vehicle they were on before
     // linking the new one, so matching logic never has to reason about a driver "having"
     // more than one active assignment source.
@@ -2681,6 +2947,7 @@ export class SettingsService {
       throw internalError(`Could not assign this driver.`, error);
     });
 
+    const driverName = leaving.length ? await this.displayName(driverId) : '';
     await Promise.all([
       this.notifications.create({
         userId: driverId, role: 'DRIVER', title: 'Truck assigned',
@@ -2688,10 +2955,16 @@ export class SettingsService {
         tone: 'SUCCESS', entity: 'Vehicle', entityId: updated.id, actionUrl: '/driver/jobs',
       }),
       this.notifications.create({
-        userId: vehicle.ownerId, title: 'Driver assigned to your truck',
-        body: `${assignedBy} assigned a driver to ${updated.plateNumber}.`,
+        userId: vehicle.ownerId,
+        title: ownerNotice?.title ?? 'Driver assigned to your truck',
+        body: ownerNotice?.body ?? `${assignedBy} assigned a driver to ${updated.plateNumber}.`,
         tone: 'INFO', entity: 'Vehicle', entityId: updated.id, actionUrl: `/owner/vehicle-documents/${updated.id}`,
       }),
+      ...leaving.map((previous) => this.notifications.create({
+        userId: previous.ownerId, title: 'Driver moved to another truck',
+        body: `${driverName} now drives another truck, so ${previous.plateNumber} has no driver.`,
+        tone: 'WARNING', entity: 'Vehicle', entityId: previous.id, actionUrl: '/owner/drivers',
+      }).catch(() => null)),
     ]);
 
     return { id: updated.id, plateNumber: updated.plateNumber, assignedDriverId: updated.assignedDriverId };
@@ -2717,10 +2990,174 @@ export class SettingsService {
   }
 
   async unassignDriverFromOwnedVehicle(vehicleId: string, ownerId: string) {
-    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { ownerId: true } });
+    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { ownerId: true, plateNumber: true, assignedDriverId: true } });
     if (!vehicle) throw new NotFoundException('Truck not found.');
     if (vehicle.ownerId !== ownerId) throw new ForbiddenException('You can only unassign drivers from trucks that belong to your fleet.');
+    if (vehicle.assignedDriverId) {
+      // 3 Dec: an owner could take the driver off mid-trip, leaving the customer's load without its truck.
+      const trip = await this.liveTruckTrip(vehicleId, vehicle.assignedDriverId);
+      if (trip) throw new BadRequestException(`${vehicle.plateNumber} and its driver are on ${trip.shipment.reference}. You can change the driver after delivery.`);
+    }
     return this.unassignDriverFromVehicle(vehicleId);
+  }
+
+  /** A driver stops driving a truck they were assigned to (not during a trip). */
+  async leaveTruck(vehicleId: string, driverId: string) {
+    const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { id: true, ownerId: true, plateNumber: true, assignedDriverId: true } });
+    if (!vehicle || vehicle.assignedDriverId !== driverId) throw new NotFoundException('You are not assigned to this truck.');
+    const trip = await this.liveTruckTrip(vehicleId, driverId);
+    if (trip) throw new BadRequestException(`You are on ${trip.shipment.reference} with ${vehicle.plateNumber}. You can leave the truck after delivery.`);
+    await this.prisma.vehicle.update({ where: { id: vehicleId }, data: { assignedDriverId: null } }).catch((error) => {
+      throw internalError(`Could not leave this truck.`, error);
+    });
+    await this.notifications.create({
+      userId: vehicle.ownerId, title: 'Driver left your truck',
+      body: `${await this.displayName(driverId)} stopped driving ${vehicle.plateNumber}. Invite another driver from Drivers.`,
+      tone: 'WARNING', entity: 'Vehicle', entityId: vehicle.id, actionUrl: '/owner/drivers',
+    }).catch(() => null);
+    return { id: vehicle.id, plateNumber: vehicle.plateNumber, assignedDriverId: null };
+  }
+
+  /** Owner corrects a truck's details. Size cannot change while a load is matched to it. */
+  async updateOwnedVehicle(
+    vehicleId: string,
+    ownerId: string,
+    input: { reg?: unknown; plateNumber?: unknown; type?: unknown; capacity?: unknown; volumeCapacity?: unknown; capacityM3?: unknown; base?: unknown },
+  ) {
+    const vehicle = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, ownerId } });
+    if (!vehicle) throw new NotFoundException('Truck not found for this owner account.');
+    const data: Prisma.VehicleUpdateInput = {};
+
+    const plateInput = input.reg ?? input.plateNumber;
+    if (plateInput !== undefined) {
+      const plateNumber = requiredText(plateInput, { label: 'Plate number', max: 20 }).toUpperCase();
+      if (!/^[A-Z0-9][A-Z0-9 -]*$/.test(plateNumber)) throw new BadRequestException('A plate number uses letters, numbers, spaces and dashes only.');
+      if (plateNumber !== vehicle.plateNumber) {
+        // Customers' receipts and the registration papers name the plate; it can only be
+        // corrected on a truck that has never been offered a load and whose papers are not in review.
+        const [used, papers] = await Promise.all([
+          this.prisma.driverAssignment.count({ where: { vehicleId } }),
+          this.prisma.$queryRawUnsafe<Array<{ id: string }>>(
+            `select "id" from "VehicleDocument" where "vehicleId" = $1 and "type" = 'REGISTRATION'
+               and "state" in ('VERIFIED'::"DriverDocumentState", 'PENDING_REVIEW'::"DriverDocumentState") limit 1`,
+            vehicleId,
+          ),
+        ]);
+        if (used || papers.length) throw new BadRequestException('The plate is on this truck\'s loads or registration papers, so it cannot be changed. Contact support if it is wrong.');
+        data.plateNumber = plateNumber;
+      }
+    }
+    if (input.type !== undefined) {
+      const type = requiredText(input.type, { label: 'Truck type', max: 60 });
+      if (type !== vehicle.type) data.type = type;
+    }
+    if (input.capacity !== undefined) {
+      const capacityKg = parseCapacityKg(input.capacity);
+      if (!capacityKg) throw new BadRequestException('Enter a valid weight capacity, e.g. "30 tons" or "30000 kg".');
+      if (capacityKg !== vehicle.capacityKg) data.capacityKg = capacityKg;
+    }
+    const volumeInput = input.volumeCapacity ?? input.capacityM3;
+    if (volumeInput !== undefined) {
+      const capacityM3 = parseCapacityM3(volumeInput);
+      if (!capacityM3) throw new BadRequestException('Enter a valid body volume in cubic meters, e.g. "55" (up to 200).');
+      if (capacityM3 !== vehicle.capacityM3) data.capacityM3 = capacityM3;
+    }
+    if (input.base !== undefined) data.registrationState = optionalText(input.base, { label: 'Base', max: 100 });
+
+    if (data.type !== undefined || data.capacityKg !== undefined || data.capacityM3 !== undefined) {
+      const trip = await this.liveTruckTrip(vehicleId);
+      if (trip) throw new BadRequestException(`${vehicle.plateNumber} is matched to ${trip.shipment.reference}. Change its type or size after delivery.`);
+    }
+
+    const updated = Object.keys(data).length
+      ? await this.prisma.vehicle.update({ where: { id: vehicleId }, data }).catch((error) => {
+          if (isUniqueClash(error, 'plateNumber')) throw new BadRequestException('A truck with this plate number is already registered.');
+          throw internalError(`Could not save this truck.`, error);
+        })
+      : vehicle;
+    return {
+      id: updated.id,
+      reg: updated.plateNumber,
+      type: updated.type,
+      capacityKg: updated.capacityKg,
+      capacityM3: updated.capacityM3,
+      base: updated.registrationState,
+      isActive: updated.isActive,
+      message: 'Truck details saved.',
+    };
+  }
+
+  /**
+   * Owner removes a truck. One that never carried or was offered a load is deleted with its
+   * papers and expenses; one with loads is taken out of service instead, so customers' shipment
+   * records and the owner's settlements keep their truck. Refused while a load depends on it.
+   */
+  async removeOwnedVehicle(vehicleId: string, ownerId: string) {
+    const vehicle = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, ownerId } });
+    if (!vehicle) throw new NotFoundException('Truck not found for this owner account.');
+    const trip = await this.liveTruckTrip(vehicleId, vehicle.assignedDriverId);
+    if (trip) throw new BadRequestException(`${vehicle.plateNumber} is on ${trip.shipment.reference}. You can remove it after delivery.`);
+
+    await this.ensureFleetInvites();
+    const invites = await this.prisma.$queryRawUnsafe<Array<{ id: string; driverId: string }>>(
+      `update "FleetInvite" set "status" = 'CANCELLED', "respondedAt" = current_timestamp
+       where "vehicleId" = $1 and "status" = 'PENDING' returning "id", "driverId"`,
+      vehicleId,
+    );
+    const everUsed = await this.prisma.driverAssignment.count({ where: { vehicleId } });
+    if (everUsed) {
+      await this.prisma.vehicle.update({ where: { id: vehicleId }, data: { isActive: false, assignedDriverId: null } }).catch((error) => {
+        throw internalError(`Could not take this truck out of service.`, error);
+      });
+    } else {
+      // Its papers, expenses and invites go with it. Deleted explicitly rather than trusting
+      // every live foreign key to cascade (some of these tables were created at runtime).
+      await this.ensureVehicleExpenseLedger();
+      await this.prisma.$transaction([
+        this.prisma.$executeRawUnsafe('delete from "VehicleDocument" where "vehicleId" = $1', vehicleId),
+        this.prisma.$executeRawUnsafe('delete from "VehicleExpense" where "vehicleId" = $1', vehicleId),
+        this.prisma.$executeRawUnsafe('delete from "FleetInvite" where "vehicleId" = $1', vehicleId),
+        this.prisma.vehicle.delete({ where: { id: vehicleId } }),
+      ]).catch((error) => {
+        throw internalError(`Could not remove this truck.`, error);
+      });
+    }
+
+    const removed = everUsed ? 'was taken out of service by its owner' : 'was removed by its owner';
+    await Promise.all([
+      vehicle.assignedDriverId
+        ? this.notifications.create({
+            userId: vehicle.assignedDriverId, role: 'DRIVER', title: 'Truck unassigned',
+            body: `${vehicle.plateNumber} ${removed}, so you no longer drive it.`,
+            tone: 'WARNING', entity: 'Vehicle', entityId: vehicle.id, actionUrl: '/driver/trucks',
+          }).catch(() => null)
+        : null,
+      ...invites.map((invite) => this.notifications.create({
+        userId: invite.driverId, role: 'DRIVER', title: 'Truck invite closed',
+        body: `${vehicle.plateNumber} ${removed}, so this invite has closed.`,
+        tone: 'INFO', entity: 'FleetInvite', entityId: invite.id, actionUrl: '/driver/trucks',
+      }).catch(() => null)),
+      this.prisma.auditLog.create({
+        data: { actorId: ownerId, action: everUsed ? 'VEHICLE_DEACTIVATED' : 'VEHICLE_DELETED', entity: 'Vehicle', entityId: vehicleId, metadata: this.toJson({ plateNumber: vehicle.plateNumber }) },
+      }).catch(() => null),
+    ]);
+    return {
+      id: vehicleId,
+      plateNumber: vehicle.plateNumber,
+      result: everUsed ? 'OUT_OF_SERVICE' : 'DELETED',
+      message: everUsed
+        ? `${vehicle.plateNumber} is out of service. Its past loads stay on record; you can put it back in service later.`
+        : `${vehicle.plateNumber} was removed from your fleet.`,
+    };
+  }
+
+  async reactivateOwnedVehicle(vehicleId: string, ownerId: string) {
+    const vehicle = await this.prisma.vehicle.findFirst({ where: { id: vehicleId, ownerId }, select: { id: true, plateNumber: true } });
+    if (!vehicle) throw new NotFoundException('Truck not found for this owner account.');
+    await this.prisma.vehicle.update({ where: { id: vehicleId }, data: { isActive: true } }).catch((error) => {
+      throw internalError(`Could not put this truck back in service.`, error);
+    });
+    return { id: vehicle.id, plateNumber: vehicle.plateNumber, isActive: true, message: `${vehicle.plateNumber} is back in service. Invite a driver to start taking loads.` };
   }
 
   // A real read failure used to be indistinguishable from "no row yet" (the normal state

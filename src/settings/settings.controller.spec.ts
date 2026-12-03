@@ -41,6 +41,38 @@ describe('SettingsController owner fleet assignment', () => {
   });
 });
 
+describe('SettingsController truck invites and truck management', () => {
+  it('only a driver answers invites or leaves a truck; only an owner edits, removes or invites', async () => {
+    const settings = {
+      respondToFleetInvite: jest.fn().mockResolvedValue({ status: 'ACCEPTED' }),
+      leaveTruck: jest.fn().mockResolvedValue({}),
+      removeOwnedVehicle: jest.fn().mockResolvedValue({}),
+      updateOwnedVehicle: jest.fn().mockResolvedValue({}),
+      cancelFleetInvite: jest.fn().mockResolvedValue({}),
+    } as unknown as SettingsService;
+    const requireRole = jest.fn(async (_header: string, roles: string[]) => ({ sub: roles[0] === 'DRIVER' ? 'driver-1' : 'owner-1', role: roles[0] }));
+    const controller = new SettingsController(settings, { requireRole } as unknown as RequestUserService);
+    const mocks = settings as unknown as Record<string, jest.Mock>;
+
+    await controller.acceptFleetInvite('invite-1', 'Bearer d');
+    await controller.declineFleetInvite('invite-1', 'Bearer d');
+    await controller.leaveTruck('vehicle-1', 'Bearer d');
+    expect(requireRole).toHaveBeenNthCalledWith(1, 'Bearer d', ['DRIVER']);
+    expect(requireRole).toHaveBeenNthCalledWith(3, 'Bearer d', ['DRIVER']);
+    expect(mocks.respondToFleetInvite).toHaveBeenCalledWith('invite-1', 'driver-1', 'ACCEPT');
+    expect(mocks.respondToFleetInvite).toHaveBeenCalledWith('invite-1', 'driver-1', 'DECLINE');
+    expect(mocks.leaveTruck).toHaveBeenCalledWith('vehicle-1', 'driver-1');
+
+    await controller.updateOwnedVehicle('vehicle-1', { capacity: '10 tons' }, 'Bearer o');
+    await controller.removeOwnedVehicle('vehicle-1', 'Bearer o');
+    await controller.cancelFleetInvite('invite-1', 'Bearer o');
+    expect(requireRole).toHaveBeenLastCalledWith('Bearer o', ['TRUCK_OWNER']);
+    expect(mocks.updateOwnedVehicle).toHaveBeenCalledWith('vehicle-1', 'owner-1', { capacity: '10 tons' });
+    expect(mocks.removeOwnedVehicle).toHaveBeenCalledWith('vehicle-1', 'owner-1');
+    expect(mocks.cancelFleetInvite).toHaveBeenCalledWith('invite-1', 'owner-1');
+  });
+});
+
 describe('SettingsController owner settlements', () => {
   it('requires a truck-owner session for earnings and withdrawal requests', async () => {
     const settings = {

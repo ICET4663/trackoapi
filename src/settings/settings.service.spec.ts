@@ -769,9 +769,10 @@ describe('SettingsService fleet assignments', () => {
     const userFindUnique = jest.fn().mockResolvedValue(verifiedDriver);
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const update = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', assignedDriverId: 'driver-1' });
+    const findMany = jest.fn().mockResolvedValue([{ id: 'vehicle-9', plateNumber: 'OLD-9', ownerId: 'owner-9' }]);
     const transaction = jest.fn(async (_ops: unknown[]) => [await updateMany(), await update()]);
     const { service, notificationsCreate } = buildService({
-      vehicle: { findUnique: vehicleFindUnique, updateMany, update },
+      vehicle: { findUnique: vehicleFindUnique, updateMany, update, findMany },
       user: { findUnique: userFindUnique },
       $transaction: transaction,
     });
@@ -785,6 +786,8 @@ describe('SettingsService fleet assignments', () => {
     }));
     expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'driver-1', tone: 'SUCCESS' }));
     expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner-1' }));
+    // The owner of the truck the driver left is told, not left to find out.
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner-9', title: 'Driver moved to another truck' }));
   });
 
   it('does not move a driver away from the truck attached to a live shipment', async () => {
@@ -804,22 +807,107 @@ describe('SettingsService fleet assignments', () => {
     expect(transaction).not.toHaveBeenCalled();
   });
 
-  it('lets an owner assign a verified driver to a ready truck in their own fleet', async () => {
-    const vehicleFindUnique = jest.fn()
-      .mockResolvedValueOnce({ ownerId: 'owner-1' })
-      .mockResolvedValueOnce({ id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'owner-1', documents: readyDocuments });
-    const userFindUnique = jest.fn().mockResolvedValue(verifiedDriver);
-    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
-    const update = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'owner-1', assignedDriverId: 'driver-1' });
-    const transaction = jest.fn(async () => [await updateMany(), await update()]);
-    const { service } = buildService({
-      vehicle: { findUnique: vehicleFindUnique, updateMany, update },
-      user: { findUnique: userFindUnique },
-      $transaction: transaction,
+  it('an owner invites a driver instead of assigning them; the truck is unchanged until the driver accepts', async () => {
+    const vehicleFindUnique = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', type: 'Flatbed', ownerId: 'owner-1', isActive: true, assignedDriverId: null, documents: readyDocuments });
+    const update = jest.fn();
+    const executeRawUnsafe = jest.fn().mockResolvedValue(1);
+    const queryRawUnsafe = jest.fn().mockResolvedValue([]);
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: vehicleFindUnique, update, findFirst: jest.fn().mockResolvedValue({ plateNumber: 'OTHER-2' }) },
+      user: { findUnique: jest.fn().mockResolvedValue({ ...verifiedDriver, email: 'owner@tracko.ng', profile: { fullName: 'Owner One' } }) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+      $executeRawUnsafe: executeRawUnsafe,
+      $queryRawUnsafe: queryRawUnsafe,
     });
 
-    await expect(service.assignDriverToOwnedVehicle('vehicle-1', 'driver-1', 'owner-1'))
-      .resolves.toMatchObject({ id: 'vehicle-1', assignedDriverId: 'driver-1' });
+    const result = await service.assignDriverToOwnedVehicle('vehicle-1', 'driver-1', 'owner-1');
+
+    expect(result).toMatchObject({ status: 'PENDING', plateNumber: 'LAG-1', alreadyInvited: false });
+    expect(update).not.toHaveBeenCalled();
+    expect(executeRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('insert into "FleetInvite"'), expect.any(String), 'vehicle-1', 'owner-1', 'driver-1');
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 'driver-1', title: 'Truck invite', actionUrl: '/driver/trucks',
+      body: expect.stringContaining('Accepting moves you off OTHER-2'),
+    }));
+  });
+
+  it('sends one invite per truck and driver: a repeat tap returns the open invite', async () => {
+    const vehicleFindUnique = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'owner-1', isActive: true, assignedDriverId: null, documents: readyDocuments });
+    const executeRawUnsafe = jest.fn().mockResolvedValue(1);
+    const queryRawUnsafe = jest.fn().mockResolvedValue([{ id: 'invite-open' }]);
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: vehicleFindUnique },
+      user: { findUnique: jest.fn().mockResolvedValue(verifiedDriver) },
+      $executeRawUnsafe: executeRawUnsafe,
+      $queryRawUnsafe: queryRawUnsafe,
+    });
+
+    await expect(service.inviteDriverToOwnedVehicle('vehicle-1', 'driver-1', 'owner-1'))
+      .resolves.toMatchObject({ id: 'invite-open', alreadyInvited: true });
+    expect(executeRawUnsafe).not.toHaveBeenCalledWith(expect.stringContaining('insert into "FleetInvite"'), expect.anything(), expect.anything(), expect.anything(), expect.anything());
+    expect(notificationsCreate).not.toHaveBeenCalled();
+  });
+
+  it('refuses to invite a driver to a truck that is out of service', async () => {
+    const vehicleFindUnique = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'owner-1', isActive: false, documents: readyDocuments });
+    const { service } = buildService({ vehicle: { findUnique: vehicleFindUnique } });
+
+    await expect(service.inviteDriverToOwnedVehicle('vehicle-1', 'driver-1', 'owner-1')).rejects.toThrow('out of service');
+  });
+
+  it('assigns the truck when the driver accepts, and tells the owner', async () => {
+    const queryRawUnsafe = jest.fn(async (sql: string) => (
+      sql.includes('select "id", "vehicleId", "ownerId" from "FleetInvite"') ? [{ id: 'invite-1', vehicleId: 'vehicle-1', ownerId: 'owner-1' }] : []
+    ));
+    const executeRawUnsafe = jest.fn().mockResolvedValue(1);
+    const vehicleFindUnique = jest.fn(async (args: { select?: unknown }) => (
+      args.select
+        ? { plateNumber: 'LAG-1', ownerId: 'owner-1', isActive: true }
+        : { id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'owner-1', isActive: true, documents: readyDocuments }
+    ));
+    const updateMany = jest.fn().mockResolvedValue({ count: 0 });
+    const update = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', assignedDriverId: 'driver-1' });
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: vehicleFindUnique, findMany: jest.fn().mockResolvedValue([]), updateMany, update },
+      user: { findUnique: jest.fn().mockResolvedValue({ ...verifiedDriver, email: 'd@tracko.ng', profile: { fullName: 'Ada Driver' } }) },
+      $transaction: jest.fn(async () => [await updateMany(), await update()]),
+      $queryRawUnsafe: queryRawUnsafe,
+      $executeRawUnsafe: executeRawUnsafe,
+    });
+
+    const result = await service.respondToFleetInvite('invite-1', 'driver-1', 'accept');
+
+    expect(result).toMatchObject({ status: 'ACCEPTED', vehicle: { assignedDriverId: 'driver-1' } });
+    expect(executeRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('update "FleetInvite" set "status" = $2'), 'invite-1', 'ACCEPTED');
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 'owner-1', title: 'Truck invite accepted', body: 'Ada Driver accepted your invite and now drives LAG-1.',
+    }));
+  });
+
+  it('declining an invite leaves the truck alone and tells the owner', async () => {
+    const queryRawUnsafe = jest.fn().mockResolvedValue([{ id: 'invite-1', vehicleId: 'vehicle-1', ownerId: 'owner-1' }]);
+    const executeRawUnsafe = jest.fn().mockResolvedValue(1);
+    const update = jest.fn();
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: jest.fn().mockResolvedValue({ plateNumber: 'LAG-1', ownerId: 'owner-1', isActive: true }), update },
+      user: { findUnique: jest.fn().mockResolvedValue({ email: 'd@tracko.ng', profile: { fullName: 'Ada Driver' } }) },
+      $queryRawUnsafe: queryRawUnsafe,
+      $executeRawUnsafe: executeRawUnsafe,
+    });
+
+    await expect(service.respondToFleetInvite('invite-1', 'driver-1', 'DECLINE')).resolves.toMatchObject({ status: 'DECLINED' });
+    expect(update).not.toHaveBeenCalled();
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner-1', title: 'Truck invite declined' }));
+  });
+
+  it('a driver cannot answer an invite that is not theirs or no longer open', async () => {
+    const { service } = buildService({
+      $queryRawUnsafe: jest.fn().mockResolvedValue([]),
+      $executeRawUnsafe: jest.fn().mockResolvedValue(1),
+    });
+
+    await expect(service.respondToFleetInvite('invite-1', 'driver-2', 'ACCEPT')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.respondToFleetInvite('invite-1', 'driver-2', 'MAYBE')).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('prevents an owner from assigning a truck outside their fleet', async () => {
@@ -857,6 +945,96 @@ describe('SettingsService fleet assignments', () => {
 
     await expect(service.unassignDriverFromOwnedVehicle('vehicle-1', 'owner-1'))
       .rejects.toThrow('belong to your fleet');
+  });
+
+  const liveTrip = { status: 'ACCEPTED', shipment: { reference: 'TRK-LIVE-1' } };
+
+  it('an owner cannot take the driver off a truck that is carrying a customer\'s load', async () => {
+    const update = jest.fn();
+    const { service } = buildService({
+      vehicle: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1', plateNumber: 'LAG-1', assignedDriverId: 'driver-1' }), update },
+      driverAssignment: { findFirst: jest.fn().mockResolvedValue(liveTrip) },
+    });
+
+    await expect(service.unassignDriverFromOwnedVehicle('vehicle-1', 'owner-1')).rejects.toThrow('on TRK-LIVE-1');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('a driver can leave a truck between trips (the owner is told) but not during one', async () => {
+    const update = jest.fn().mockResolvedValue({});
+    const findFirst = jest.fn().mockResolvedValueOnce(liveTrip).mockResolvedValueOnce(null);
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: jest.fn().mockResolvedValue({ id: 'vehicle-1', ownerId: 'owner-1', plateNumber: 'LAG-1', assignedDriverId: 'driver-1' }), update },
+      user: { findUnique: jest.fn().mockResolvedValue({ email: 'd@tracko.ng', profile: { fullName: 'Ada Driver' } }) },
+      driverAssignment: { findFirst },
+    });
+
+    await expect(service.leaveTruck('vehicle-1', 'driver-1')).rejects.toThrow('after delivery');
+    expect(update).not.toHaveBeenCalled();
+    await expect(service.leaveTruck('vehicle-1', 'driver-1')).resolves.toMatchObject({ assignedDriverId: null });
+    expect(update).toHaveBeenCalledWith({ where: { id: 'vehicle-1' }, data: { assignedDriverId: null } });
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner-1', title: 'Driver left your truck' }));
+    await expect(service.leaveTruck('vehicle-1', 'driver-2')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  function truckService(overrides: { trip?: unknown; everUsed?: number; vehicle?: Record<string, unknown> } = {}) {
+    const vehicleRow = { id: 'vehicle-1', ownerId: 'owner-1', plateNumber: 'ZZ-CHECK-4', type: 'Flatbed', capacityKg: 5000, capacityM3: 20, registrationState: null, isActive: true, assignedDriverId: null, ...overrides.vehicle };
+    const update = jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({ ...vehicleRow, ...data }));
+    const del = jest.fn().mockResolvedValue(vehicleRow);
+    const transaction = jest.fn().mockResolvedValue([]);
+    const built = buildService({
+      vehicle: { findFirst: jest.fn().mockResolvedValue(vehicleRow), update, delete: del },
+      driverAssignment: { findFirst: jest.fn().mockResolvedValue(overrides.trip ?? null), count: jest.fn().mockResolvedValue(overrides.everUsed ?? 0) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+      $executeRawUnsafe: jest.fn().mockResolvedValue(1),
+      $queryRawUnsafe: jest.fn().mockResolvedValue([]),
+      $transaction: transaction,
+    });
+    return { ...built, update, del, transaction };
+  }
+
+  it('deletes a truck that never carried a load, with its papers', async () => {
+    const { service, update, transaction } = truckService();
+
+    await expect(service.removeOwnedVehicle('vehicle-1', 'owner-1')).resolves.toMatchObject({ result: 'DELETED' });
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('takes a truck with past loads out of service instead of deleting it, and tells its driver', async () => {
+    const { service, update, transaction, notificationsCreate } = truckService({ everUsed: 3, vehicle: { assignedDriverId: 'driver-1' } });
+
+    await expect(service.removeOwnedVehicle('vehicle-1', 'owner-1')).resolves.toMatchObject({ result: 'OUT_OF_SERVICE' });
+    expect(update).toHaveBeenCalledWith({ where: { id: 'vehicle-1' }, data: { isActive: false, assignedDriverId: null } });
+    expect(transaction).not.toHaveBeenCalled();
+    expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'driver-1', title: 'Truck unassigned' }));
+  });
+
+  it('refuses to remove a truck while a load depends on it', async () => {
+    const { service, update, transaction } = truckService({ trip: liveTrip });
+
+    await expect(service.removeOwnedVehicle('vehicle-1', 'owner-1')).rejects.toThrow('on TRK-LIVE-1');
+    expect(update).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('edits a truck, refusing a negative size and a size change during a trip', async () => {
+    const idle = truckService();
+    await expect(idle.service.updateOwnedVehicle('vehicle-1', 'owner-1', { capacity: '-5 tons' })).rejects.toThrow('valid weight capacity');
+    await expect(idle.service.updateOwnedVehicle('vehicle-1', 'owner-1', { capacity: '12 tons', base: 'Kano' }))
+      .resolves.toMatchObject({ capacityKg: 12000, base: 'Kano' });
+
+    const busy = truckService({ trip: liveTrip });
+    await expect(busy.service.updateOwnedVehicle('vehicle-1', 'owner-1', { capacity: '12 tons' })).rejects.toThrow('after delivery');
+    // The base is not part of matching, so it can change mid-trip.
+    await expect(busy.service.updateOwnedVehicle('vehicle-1', 'owner-1', { base: 'Kano' })).resolves.toMatchObject({ base: 'Kano' });
+  });
+
+  it('keeps the plate once the truck has loads on record', async () => {
+    const { service, update } = truckService({ everUsed: 1 });
+
+    await expect(service.updateOwnedVehicle('vehicle-1', 'owner-1', { reg: 'NEW-PLATE-1' })).rejects.toThrow('cannot be changed');
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

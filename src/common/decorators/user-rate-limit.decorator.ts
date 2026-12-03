@@ -33,4 +33,5 @@ export const USER_RATE_LIMITS = {
   supportRequest: { name: 'support-request', limit: 10, windowMs: HOUR, label: 'Support request' },
   dispute: { name: 'dispute', limit: 10, windowMs: HOUR, label: 'Dispute' },
   jobBoardRequest: { name: 'job-board-request', limit: 60, windowMs: 10 * MINUTE, label: 'Job request' },
+  fleetInvite: { name: 'fleet-invite', limit: 30, windowMs: HOUR, label: 'Truck invite' },
 } satisfies Record<string, UserRateLimitRule>;

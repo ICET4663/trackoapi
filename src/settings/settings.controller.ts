@@ -182,6 +182,7 @@ export class SettingsController {
     return this.settingsService.assignDriverToVehicle(body.vehicleId, body.driverId);
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.fleetInvite)
   @Post('owner/fleet-assignments')
   async assignDriverToOwnedVehicle(
     @Body() body: { vehicleId?: string; driverId?: string },
@@ -190,6 +191,65 @@ export class SettingsController {
     const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
     if (!body?.vehicleId || !body?.driverId) throw new BadRequestException('A truck and a driver must both be selected.');
     return this.settingsService.assignDriverToOwnedVehicle(body.vehicleId, body.driverId, owner.sub);
+  }
+
+  // An owner's fleet assignment is an invite: the driver accepts or declines it (3 Dec).
+  @Get('owner/fleet-invites')
+  async ownerFleetInvites(@Headers('authorization') authorization?: string) {
+    const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
+    return this.settingsService.ownerFleetInvites(owner.sub);
+  }
+
+  @Delete('owner/fleet-invites/:inviteId')
+  async cancelFleetInvite(@Param('inviteId') inviteId: string, @Headers('authorization') authorization?: string) {
+    const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
+    return this.settingsService.cancelFleetInvite(inviteId, owner.sub);
+  }
+
+  @Get('driver/fleet-invites')
+  async driverFleetInvites(@Headers('authorization') authorization?: string) {
+    const driver = await this.requestUser.requireRole(authorization, ['DRIVER']);
+    return this.settingsService.driverFleetInvites(driver.sub);
+  }
+
+  @Post('driver/fleet-invites/:inviteId/accept')
+  async acceptFleetInvite(@Param('inviteId') inviteId: string, @Headers('authorization') authorization?: string) {
+    const driver = await this.requestUser.requireRole(authorization, ['DRIVER']);
+    return this.settingsService.respondToFleetInvite(inviteId, driver.sub, 'ACCEPT');
+  }
+
+  @Post('driver/fleet-invites/:inviteId/decline')
+  async declineFleetInvite(@Param('inviteId') inviteId: string, @Headers('authorization') authorization?: string) {
+    const driver = await this.requestUser.requireRole(authorization, ['DRIVER']);
+    return this.settingsService.respondToFleetInvite(inviteId, driver.sub, 'DECLINE');
+  }
+
+  @Post('driver/vehicles/:vehicleId/leave')
+  async leaveTruck(@Param('vehicleId') vehicleId: string, @Headers('authorization') authorization?: string) {
+    const driver = await this.requestUser.requireRole(authorization, ['DRIVER']);
+    return this.settingsService.leaveTruck(vehicleId, driver.sub);
+  }
+
+  @Patch('owner/vehicles/:vehicleId')
+  async updateOwnedVehicle(
+    @Param('vehicleId') vehicleId: string,
+    @Body() body: Record<string, unknown>,
+    @Headers('authorization') authorization?: string,
+  ) {
+    const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
+    return this.settingsService.updateOwnedVehicle(vehicleId, owner.sub, body ?? {});
+  }
+
+  @Delete('owner/vehicles/:vehicleId')
+  async removeOwnedVehicle(@Param('vehicleId') vehicleId: string, @Headers('authorization') authorization?: string) {
+    const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
+    return this.settingsService.removeOwnedVehicle(vehicleId, owner.sub);
+  }
+
+  @Post('owner/vehicles/:vehicleId/reactivate')
+  async reactivateOwnedVehicle(@Param('vehicleId') vehicleId: string, @Headers('authorization') authorization?: string) {
+    const owner = await this.requestUser.requireRole(authorization, ['TRUCK_OWNER']);
+    return this.settingsService.reactivateOwnedVehicle(vehicleId, owner.sub);
   }
 
   @Delete('admin/fleet-assignments/:vehicleId')
