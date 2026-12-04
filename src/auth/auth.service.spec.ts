@@ -249,7 +249,11 @@ describe('AuthService.deleteUserByAdmin', () => {
     target?: { id: string; email: string; role: string; isActive: boolean } | null;
     deleteError?: unknown;
     adminCount?: number;
+    /** Rows for the five blocker queries, in order (see account-deletion-guards). */
+    blockerRows?: unknown[][];
   }) {
+    const queryRaw = jest.fn();
+    for (let index = 0; index < 5; index += 1) queryRaw.mockResolvedValueOnce(opts.blockerRows?.[index] ?? (index === 4 ? [{ count: 0 }] : []));
     const userDelete = jest.fn();
     if (opts.deleteError) userDelete.mockRejectedValue(opts.deleteError);
     else userDelete.mockResolvedValue(undefined);
@@ -262,10 +266,15 @@ describe('AuthService.deleteUserByAdmin', () => {
         update: userUpdate,
       },
       auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+      shipment: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      driverAssignment: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      vehicle: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      $queryRawUnsafe: queryRaw,
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
     } as unknown as PrismaService;
     const config = { get: () => undefined } as unknown as ConfigService;
     const service = new AuthService(config, {} as JwtService, prisma, { assertAllowed: jest.fn() } as unknown as RateLimitService, {} as unknown as UsersService);
-    return { service, userDelete, userUpdate };
+    return { service, userDelete, userUpdate, prisma };
   }
 
   it('hard-deletes an account with no history', async () => {
@@ -284,6 +293,27 @@ describe('AuthService.deleteUserByAdmin', () => {
     const result = await service.deleteUserByAdmin('admin-1', 'u-2');
     expect(userUpdate).toHaveBeenCalledWith({ where: { id: 'u-2' }, data: { isActive: false, verificationStatus: 'SUSPENDED' } });
     expect(result.outcome).toBe('DEACTIVATED');
+  });
+
+  // Removing used to go ahead mid-load, leaving a customer's cargo with a driver nobody
+  // could reach, the same gap account deletion had.
+  it('refuses while the driver is carrying a load, and changes nothing', async () => {
+    const { service, userDelete, userUpdate } = buildService({
+      target: { id: 'u-2', email: 'd@y.ng', role: 'DRIVER', isActive: true },
+      blockerRows: [[], [{ reference: 'TRK-7', status: 'IN_TRANSIT' }]],
+    });
+    await expect(service.deleteUserByAdmin('admin-1', 'u-2')).rejects.toThrow("can't be removed yet. Finish these first: Driver on TRK-7 (in transit).");
+    expect(userDelete).not.toHaveBeenCalled();
+    expect(userUpdate).not.toHaveBeenCalled();
+  });
+
+  it('closes unpaid bookings, unanswered offers and the truck seat when it deactivates', async () => {
+    const p2003 = new Prisma.PrismaClientKnownRequestError('FK', { code: 'P2003', clientVersion: 'x' });
+    const { service, prisma } = buildService({ target: { id: 'u-2', email: 'd@y.ng', role: 'DRIVER', isActive: true }, deleteError: p2003 });
+    await service.deleteUserByAdmin('admin-1', 'u-2');
+    expect(prisma.shipment.updateMany).toHaveBeenCalledWith({ where: { customerId: 'u-2', status: { in: ['DRAFT', 'QUOTED'] } }, data: { status: 'CANCELLED' } });
+    expect(prisma.driverAssignment.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { driverId: 'u-2', status: 'OFFERED' } }));
+    expect(prisma.vehicle.updateMany).toHaveBeenCalledWith({ where: { assignedDriverId: 'u-2' }, data: { assignedDriverId: null } });
   });
 
   it('refuses to delete your own account', async () => {

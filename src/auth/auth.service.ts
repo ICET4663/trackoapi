@@ -333,6 +333,13 @@ export class AuthService {
       }
     }
 
+    // The same rule as account deletion: never while a load, a payment, a payout or a
+    // dispute of theirs is still in progress (this route used to skip that check).
+    const blockers = await accountDeletionBlockers(this.prisma, userId);
+    if (blockers.length) {
+      throw new BadRequestException(`This account can't be removed yet. Finish these first: ${blockers.join(' ')}`);
+    }
+
     let outcome: 'DELETED' | 'DEACTIVATED';
     try {
       await this.prisma.user.delete({ where: { id: userId } });
@@ -345,6 +352,7 @@ export class AuthService {
           where: { id: userId },
           data: { isActive: false, verificationStatus: 'SUSPENDED' },
         });
+        await closeLooseEndsOfDeletedAccount(this.prisma, userId, new Date());
         outcome = 'DEACTIVATED';
       } else {
         throw new InternalServerErrorException('Could not remove this account. Please try again.');
