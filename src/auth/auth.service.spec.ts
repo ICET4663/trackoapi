@@ -433,16 +433,25 @@ describe('AuthService.refresh rotates tokens and detects reuse', () => {
 // method, so every reviewed deletion request went into a black hole no admin action could
 // resolve. These tests pin down that an admin decision actually executes the deletion.
 describe('AuthService.adminExecuteAccountDeletion', () => {
-  function buildService(user: { id: string; isActive: boolean } | null) {
+  // `blockerRows` answers the five blocker queries in order: own shipments, loads driven,
+  // loads on owned trucks, payouts in flight, open disputes.
+  function buildService(user: { id: string; isActive: boolean } | null, blockerRows: unknown[][] = []) {
     const config = { get: () => undefined } as unknown as ConfigService;
     const jwt = {} as unknown as JwtService;
     const transaction = jest.fn().mockResolvedValue(undefined);
+    const queryRaw = jest.fn();
+    for (let index = 0; index < 5; index += 1) queryRaw.mockResolvedValueOnce(blockerRows[index] ?? (index === 4 ? [{ count: 0 }] : []));
     const prisma = {
       user: { findUnique: jest.fn().mockResolvedValue(user), update: jest.fn().mockResolvedValue(undefined) },
       refreshToken: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       otpCode: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       profile: { deleteMany: jest.fn().mockResolvedValue({ count: 0 }) },
       auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+      shipment: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      driverAssignment: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      vehicle: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      $queryRawUnsafe: queryRaw,
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
       $transaction: transaction,
     } as unknown as PrismaService;
     const users = {} as unknown as UsersService;
@@ -471,6 +480,45 @@ describe('AuthService.adminExecuteAccountDeletion', () => {
 
     await expect(service.adminExecuteAccountDeletion('ghost-user', 'admin-1')).rejects.toThrow('not found');
     expect(transaction).not.toHaveBeenCalled();
+  });
+
+  // Deleting used to go ahead mid-load: a customer's cargo was left with a driver nobody
+  // could reach, or a paid shipment or payout with an account nobody could sign in to.
+  it('refuses while the driver is carrying a load, and deletes nothing', async () => {
+    const { service, transaction } = buildService({ id: 'user-1', isActive: true }, [[], [{ reference: 'TRK-1', status: 'IN_TRANSIT' }]]);
+
+    await expect(service.adminExecuteAccountDeletion('user-1', 'admin-1')).rejects.toThrow('Driver on TRK-1 (in transit)');
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses while the customer has a paid shipment, a payout is in flight or a dispute is open', async () => {
+    const { service, transaction } = buildService({ id: 'user-1', isActive: true }, [
+      [{ reference: 'TRK-2', status: 'DELIVERED' }],
+      [],
+      [{ reference: 'TRK-3', status: 'PICKED_UP', plateNumber: 'LAG-1' }],
+      [{ amountKobo: 1500000, status: 'APPROVED' }],
+      [{ count: 1 }],
+    ]);
+
+    const error = await service.adminExecuteAccountDeletion('user-1', 'admin-1').catch((caught: Error) => caught);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('Shipment TRK-2 is delivered, payment not yet released.');
+    expect(message).toContain('LAG-1 is on TRK-3 (picked up).');
+    expect(message).toContain('approved and not yet paid');
+    expect(message).toContain('A dispute is still open.');
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('closes unpaid bookings, unanswered offers and the truck seat once deleted', async () => {
+    const { service, prisma } = buildService({ id: 'user-1', isActive: true });
+
+    await service.adminExecuteAccountDeletion('user-1', 'admin-1');
+
+    expect(prisma.shipment.updateMany).toHaveBeenCalledWith({ where: { customerId: 'user-1', status: { in: ['DRAFT', 'QUOTED'] } }, data: { status: 'CANCELLED' } });
+    expect(prisma.driverAssignment.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { driverId: 'user-1', status: 'OFFERED' } }));
+    expect(prisma.vehicle.updateMany).toHaveBeenCalledWith({ where: { assignedDriverId: 'user-1' }, data: { assignedDriverId: null } });
+    expect(prisma.$executeRawUnsafe).toHaveBeenCalledTimes(2);
   });
 });
 

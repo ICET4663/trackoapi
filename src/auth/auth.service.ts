@@ -13,6 +13,7 @@ import { RegisterDto } from './dto/register.dto';
 import { RegisterRequestDto } from './dto/register-request.dto';
 import { RateLimitService } from './rate-limit.service';
 import { isStoreReviewerAccount } from '../common/store-reviewer';
+import { accountDeletionBlockers, closeLooseEndsOfDeletedAccount } from './account-deletion-guards';
 
 const PUBLIC_ROLES: UserRole[] = ['CUSTOMER', 'DRIVER', 'TRUCK_OWNER'];
 
@@ -513,6 +514,12 @@ export class AuthService {
     userId: string,
     auditEntry: { actorId: string; action: string; metadata: Record<string, unknown> },
   ) {
+    // Never while a load, a payment or a payout of theirs is still in progress.
+    const blockers = await accountDeletionBlockers(this.prisma, userId);
+    if (blockers.length) {
+      throw new BadRequestException(`This account can't be deleted yet. Finish these first: ${blockers.join(' ')}`);
+    }
+
     const deletedAt = new Date();
     const deletedMarker = `deleted_${userId}`;
     const randomPasswordHash = await bcrypt.hash(randomUUID(), 12);
@@ -544,6 +551,7 @@ export class AuthService {
         },
       }),
     ]);
+    await closeLooseEndsOfDeletedAccount(this.prisma, userId, deletedAt);
 
     return deletedAt;
   }

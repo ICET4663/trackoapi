@@ -26,6 +26,7 @@ import {
   type ShipmentLookup,
 } from '../common/support-input';
 import { DEFAULT_JOB_BOARD_PRICE_RANGE_PERCENT, JOB_BOARD_PRICE_RANGE_KEY, MAX_JOB_BOARD_PRICE_RANGE_PERCENT } from '../shipments/job-board-price';
+import { accountDeletionBlockers } from '../auth/account-deletion-guards';
 
 type Role = 'CUSTOMER' | 'DRIVER' | 'TRUCK_OWNER' | 'DISPATCHER' | 'ADMIN';
 const PREFERENCE_KEYS = [
@@ -361,20 +362,26 @@ export class SettingsService {
       actionUrl: '/admin/deletion-requests',
     });
 
+    const area = await this.roleArea(userId);
+    const blockers = await accountDeletionBlockers(this.prisma, userId).catch(() => [] as string[]);
     await this.notifications.create({
       userId,
       title: 'Deletion request received',
-      body: 'Trako will review your account deletion request and follow up according to our retention policy.',
+      body: 'Trako will review your account deletion request and follow up according to our retention policy.'
+        + (blockers.length ? ` It can be completed once these are finished: ${blockers.join(' ')}` : ''),
       tone: 'INFO',
       entity: 'User',
       entityId: userId,
-      actionUrl: '/customer/legal-document?id=account-deletion',
+      actionUrl: `${area}/legal-document?id=account-deletion`,
     });
 
     return {
       id,
       status: 'PENDING_REVIEW',
-      message: 'Account deletion request received. Trako will review and follow up.',
+      message: blockers.length
+        ? `Account deletion request received. It can be completed once these are finished: ${blockers.join(' ')}`
+        : 'Account deletion request received. Trako will review and follow up.',
+      blockers,
     };
   }
 
@@ -383,11 +390,11 @@ export class SettingsService {
   // could resolve. A request is "pending" while the target account is still active and no
   // later APPROVED/REJECTED entry exists for it yet.
   async pendingAccountDeletionRequests() {
-    return this.prisma.$queryRawUnsafe<
-      { id: string; userId: string; requestedAt: Date; reason: string | null; email: string; phone: string; fullName: string | null }[]
+    const rows = await this.prisma.$queryRawUnsafe<
+      { id: string; userId: string; requestedAt: Date; reason: string | null; email: string; phone: string; fullName: string | null; role: string }[]
     >(
       `select al."id", al."entityId" as "userId", al."createdAt" as "requestedAt",
-              al.metadata->>'reason' as "reason", u."email", u."phone", p."fullName"
+              al.metadata->>'reason' as "reason", u."email", u."phone", p."fullName", u."role"::text as "role"
        from "AuditLog" al
        join "User" u on u."id" = al."entityId"
        left join "Profile" p on p."userId" = u."id"
@@ -401,7 +408,10 @@ export class SettingsService {
          )
        order by al."createdAt" desc
        limit 100`,
-    ).then((rows) => rows.map((row) => ({
+    );
+    // A person who asked twice has two entries; the queue shows their latest request once.
+    const latest = rows.filter((row, index) => rows.findIndex((other) => other.userId === row.userId) === index);
+    return Promise.all(latest.map(async (row) => ({
       id: row.id,
       userId: row.userId,
       requestedAt: row.requestedAt.toISOString(),
@@ -409,7 +419,17 @@ export class SettingsService {
       email: row.email,
       phone: row.phone,
       fullName: row.fullName ?? row.email,
+      role: row.role,
+      // What must finish before approving can work; approving refuses until it is empty.
+      blockers: await accountDeletionBlockers(this.prisma, row.userId).catch(() => [] as string[]),
     })));
+  }
+
+  /** The signed-in area (`/customer`, `/driver`, ...) for links in a person's own notices. */
+  private async roleArea(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true } }).catch(() => null);
+    const areas: Record<string, string> = { CUSTOMER: '/customer', DRIVER: '/driver', TRUCK_OWNER: '/owner', DISPATCHER: '/dispatcher', ADMIN: '/admin' };
+    return areas[user?.role ?? 'CUSTOMER'] ?? '/customer';
   }
 
   async reviewAccountDeletionRequest(userId: string, reviewerId: string, input: { decision?: string; note?: string }) {
@@ -438,6 +458,7 @@ export class SettingsService {
       throw internalError(`Could not record this decision.`, error);
     }
 
+    const area = await this.roleArea(userId);
     await this.notifications.create({
       userId,
       title: 'Deletion request update',
@@ -447,7 +468,7 @@ export class SettingsService {
       tone: 'INFO',
       entity: 'User',
       entityId: userId,
-      actionUrl: '/customer/support',
+      actionUrl: `${area}/support`,
     });
 
     return { userId, decision: 'REJECTED' };
@@ -740,7 +761,8 @@ export class SettingsService {
         tone: 'WARNING',
         entity: 'SupportTicket',
         entityId: id,
-        actionUrl: role === 'DRIVER' ? '/driver/safety-settings' : '/customer/support',
+        // The driver's Safety screen is /driver/safety (/driver/safety-settings is only its API route).
+        actionUrl: role === 'DRIVER' ? '/driver/safety' : '/customer/support',
       }),
     ]);
 
