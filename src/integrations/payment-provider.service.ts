@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, Logger } from '@ne
 import { internalError } from '../common/input-rules';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { isStoreReviewerAccount } from '../common/store-reviewer';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -169,7 +169,9 @@ export class PaymentProviderService {
     if (reviewer && paystackMode(this.config.get<string>('PAYSTACK_SECRET_KEY')) === 'live' && !this.liveReviewerTestKey()) {
       throw new BadRequestException('Review checkout is not set up yet (no Paystack test key), so no payment was started. Please contact support.');
     }
-    const providerReference = `${reviewer ? REVIEW_REFERENCE_PREFIX : 'tracko_escrow_'}${Date.now()}`;
+    // A random part so a reference can't be guessed from the time and looked up through
+    // /v1/payments/paystack/verify (it used to be the prefix and Date.now() only).
+    const providerReference = `${reviewer ? REVIEW_REFERENCE_PREFIX : 'tracko_escrow_'}${Date.now()}_${randomBytes(6).toString('hex')}`;
     const status = this.status();
 
     try {
@@ -543,11 +545,13 @@ export class PaymentProviderService {
 
     const payment = this.extractPaymentEvent({ event: 'charge.success', data: payload.data });
     const verified = Boolean(response.ok && payload.status && payload.data?.status === 'success');
-    if (verified && payment.shipmentId && actor && !['ADMIN', 'DISPATCHER'].includes(actor.role)) {
-      const shipment = await this.prisma.shipment.findUnique({
-        where: { id: payment.shipmentId },
-        select: { customerId: true },
-      });
+    // Only the shipment's customer (or operations) learns anything about a payment. This
+    // used to apply to successful payments only, so a declined or abandoned payment's
+    // shipment and amount went to anyone signed in who had (or guessed) the reference.
+    if (actor && !['ADMIN', 'DISPATCHER'].includes(actor.role)) {
+      const shipment = payment.shipmentId
+        ? await this.prisma.shipment.findUnique({ where: { id: payment.shipmentId }, select: { customerId: true } })
+        : null;
       if (!shipment || shipment.customerId !== actor.sub) {
         throw new ForbiddenException('This payment belongs to another customer account.');
       }

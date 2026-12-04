@@ -79,7 +79,7 @@ describe('Store reviewers pay in Paystack test mode once live keys are on', () =
     await service.initializeEscrow({ shipmentId: 'ship-1' });
 
     expect(initializeCall().authorization).toBe(`Bearer ${TEST_KEY}`);
-    expect(initializeCall().reference).toMatch(/^tracko_review_\d+$/);
+    expect(initializeCall().reference).toMatch(/^tracko_review_\d+_[0-9a-f]{12}$/);
   });
 
   it('keeps a real customer on the live key', async () => {
@@ -88,7 +88,7 @@ describe('Store reviewers pay in Paystack test mode once live keys are on', () =
     await service.initializeEscrow({ shipmentId: 'ship-1' });
 
     expect(initializeCall().authorization).toBe(`Bearer ${LIVE_KEY}`);
-    expect(initializeCall().reference).toMatch(/^tracko_escrow_\d+$/);
+    expect(initializeCall().reference).toMatch(/^tracko_escrow_\d+_[0-9a-f]{12}$/);
   });
 
   it('refuses a reviewer\'s checkout in live mode when no test key is set, instead of charging real money', async () => {

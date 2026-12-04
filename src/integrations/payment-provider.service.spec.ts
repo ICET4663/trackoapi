@@ -427,5 +427,51 @@ describe('PaymentProviderService customer payment verification ownership', () =>
     await expect(service.verifyPaystackPayment('ref-owned', { sub: 'customer-other', role: 'CUSTOMER' }))
       .rejects.toThrow('This payment belongs to another customer account.');
   });
+
+  // Before, only successful payments were checked: a declined or abandoned payment's
+  // shipment id and amount went to anyone signed in who had or guessed the reference.
+  function serviceFor(transaction: Record<string, unknown>) {
+    const config = {
+      get: jest.fn((key: string) => (key === 'PAYSTACK_SECRET_KEY' ? 'sk_test_fake' : undefined)),
+    } as unknown as ConfigService;
+    const prisma = {
+      shipment: { findUnique: jest.fn().mockResolvedValue({ customerId: 'customer-owner', reference: 'TRK-1', status: 'PENDING_PAYMENT' }) },
+      auditLog: { create: jest.fn().mockResolvedValue(undefined) },
+    } as unknown as PrismaService;
+    (global as unknown as { fetch: jest.Mock }).fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ status: true, data: transaction }),
+    });
+    const notificationCreate = jest.fn().mockResolvedValue(null);
+    const service = new PaymentProviderService(config, prisma, { create: notificationCreate } as unknown as NotificationsService);
+    return { service, notificationCreate };
+  }
+
+  it('tells another customer nothing about a declined payment, and sends no notice', async () => {
+    const { service, notificationCreate } = serviceFor({
+      status: 'failed', reference: 'ref-declined', amount: 500000, currency: 'NGN', metadata: { shipmentId: 'ship-owned' },
+    });
+
+    await expect(service.verifyPaystackPayment('ref-declined', { sub: 'customer-other', role: 'CUSTOMER' }))
+      .rejects.toThrow('This payment belongs to another customer account.');
+    expect(notificationCreate).not.toHaveBeenCalled();
+  });
+
+  it('tells a customer nothing about a payment that is not for a Trako shipment', async () => {
+    const { service } = serviceFor({ status: 'success', reference: 'other-ref', amount: 900000, currency: 'NGN', metadata: {} });
+
+    await expect(service.verifyPaystackPayment('other-ref', { sub: 'customer-owner', role: 'CUSTOMER' }))
+      .rejects.toThrow('This payment belongs to another customer account.');
+  });
+
+  it('still answers the shipment customer about a declined payment', async () => {
+    const { service } = serviceFor({
+      status: 'failed', reference: 'ref-declined', amount: 500000, currency: 'NGN', metadata: { shipmentId: 'ship-owned' },
+    });
+
+    const result = await service.verifyPaystackPayment('ref-declined', { sub: 'customer-owner', role: 'CUSTOMER' });
+    expect(result.verified).toBe(false);
+    expect(result.shipmentId).toBe('ship-owned');
+  });
 });
 

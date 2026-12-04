@@ -78,6 +78,7 @@ export class IntegrationsController {
     });
   }
 
+  @UserRateLimit(USER_RATE_LIMITS.paymentVerify)
   @Get('payments/paystack/verify/:reference')
   async verifyPaystackPayment(@Param('reference') reference: string, @Headers('authorization') authorization?: string) {
     const user = await this.requestUser.fromAuthorizationHeader(authorization);

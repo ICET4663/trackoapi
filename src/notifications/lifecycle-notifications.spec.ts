@@ -93,7 +93,8 @@ describe('Unsuccessful Paystack payments notify the customer', () => {
   it('another customer checking the reference cannot trigger the alert', async () => {
     const { service, notificationCreate } = buildService('failed');
 
-    await service.verifyPaystackPayment('ref-9', { sub: 'someone-else', role: 'CUSTOMER' });
+    await expect(service.verifyPaystackPayment('ref-9', { sub: 'someone-else', role: 'CUSTOMER' }))
+      .rejects.toThrow('This payment belongs to another customer account.');
 
     expect(notificationCreate).not.toHaveBeenCalled();
   });

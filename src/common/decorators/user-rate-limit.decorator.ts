@@ -30,6 +30,8 @@ export const USER_RATE_LIMITS = {
   kycSubmission: { name: 'kyc-submission', limit: 10, windowMs: HOUR, label: 'Verification' },
   shipmentCreate: { name: 'shipment-create', limit: 20, windowMs: HOUR, label: 'Booking' },
   paymentStart: { name: 'payment-start', limit: 20, windowMs: HOUR, label: 'Payment' },
+  // Each check calls Paystack with the platform's key; the app checks on return and on a tap.
+  paymentVerify: { name: 'payment-verify', limit: 60, windowMs: 10 * MINUTE, label: 'Payment check' },
   supportRequest: { name: 'support-request', limit: 10, windowMs: HOUR, label: 'Support request' },
   dispute: { name: 'dispute', limit: 10, windowMs: HOUR, label: 'Dispute' },
   jobBoardRequest: { name: 'job-board-request', limit: 60, windowMs: 10 * MINUTE, label: 'Job request' },
