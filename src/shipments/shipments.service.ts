@@ -110,6 +110,8 @@ const RELEASABLE_BEFORE_PICKUP: ShipmentStatus[] = ['DRIVER_ASSIGNED', 'DRIVER_E
 const CARGO_ON_BOARD: ShipmentStatus[] = ['PICKED_UP', 'IN_TRANSIT', 'ARRIVED_DESTINATION'];
 // Drivers with a fresh position this close to the pickup are offered a load before anyone further away.
 const NEARBY_PICKUP_KM = 50;
+// Assignments that still give a driver, or the owner of their truck, a view of the load.
+const LIVE_ASSIGNMENT_STATUSES: AssignmentStatus[] = ['OFFERED', 'ACCEPTED'];
 
 @Injectable()
 export class ShipmentsService {
@@ -371,11 +373,23 @@ export class ShipmentsService {
 
       if (role === 'DRIVER') {
         const assignments = await this.prisma.driverAssignment.findMany({
-          where: { driverId: userId },
+          where: { driverId: userId, status: { in: LIVE_ASSIGNMENT_STATUSES } },
           include: { shipment: { include: { timeline: { orderBy: { createdAt: 'asc' } } } } },
           orderBy: { offeredAt: 'desc' },
         });
         return assignments.map((assignment) => this.toShipmentRecord(assignment.shipment));
+      }
+
+      if (role === 'TRUCK_OWNER') {
+        // 4 Dec: owners fell through to the operations list below and saw the 100 newest
+        // shipments of every customer. Now only loads offered to or carried by their trucks.
+        const shipments = await this.prisma.shipment.findMany({
+          where: { assignments: { some: { status: { in: LIVE_ASSIGNMENT_STATUSES }, vehicle: { ownerId: userId } } } },
+          include: { timeline: { orderBy: { createdAt: 'asc' } } },
+          orderBy: { createdAt: 'desc' },
+          take: 100,
+        });
+        return shipments.map((shipment) => this.toShipmentRecord(shipment));
       }
 
       const shipments = await this.prisma.shipment.findMany({
@@ -415,12 +429,16 @@ export class ShipmentsService {
 
     // Authorization failures must propagate as real errors, not be swallowed into a
     // successful-looking preview response - that would silently defeat this check.
+    // 4 Dec: drivers and truck owners only while the load is offered to them or theirs.
+    // Any past assignment used to count, so a driver who declined, let the offer expire
+    // or was taken off kept the pickup contact phone and addresses for good.
+    const live = shipment.assignments.filter((assignment) => LIVE_ASSIGNMENT_STATUSES.includes(assignment.status));
     const canView =
       role === 'ADMIN' ||
       role === 'DISPATCHER' ||
       shipment.customerId === userId ||
-      shipment.assignments.some((assignment) => assignment.driverId === userId) ||
-      (role === 'TRUCK_OWNER' && shipment.assignments.some((assignment) => assignment.vehicle?.ownerId === userId));
+      live.some((assignment) => assignment.driverId === userId) ||
+      (role === 'TRUCK_OWNER' && live.some((assignment) => assignment.vehicle?.ownerId === userId));
 
     if (!canView) throw new ForbiddenException('You do not have access to this shipment.');
     return this.toShipmentRecord(shipment);
@@ -658,11 +676,21 @@ export class ShipmentsService {
       if (!canView) throw new ForbiddenException('You do not have access to this shipment assignment history.');
       shipmentId = shipment.id;
     }
+    // 4 Dec: the full history (every driver offered, with email and phone) is for
+    // operations. It used to go to anyone linked to the load, so a driver who declined
+    // it, or the owner of a truck once offered it, read every other driver's contacts.
+    // Now the customer sees the driver who took the load, a driver their own offers,
+    // and an owner the offers made to their trucks.
+    const scope: Prisma.DriverAssignmentWhereInput =
+      !userId || !role || role === 'ADMIN' || role === 'DISPATCHER' ? {}
+        : role === 'DRIVER' ? { driverId: userId }
+          : role === 'TRUCK_OWNER' ? { vehicle: { ownerId: userId } }
+            : { status: 'ACCEPTED' };
     await this.expireStaleAssignmentOffers(shipmentId);
     try {
       const validityMinutes = await this.assignmentOfferValidityMinutes();
       const assignments = await this.prisma.driverAssignment.findMany({
-        where: { shipmentId },
+        where: { shipmentId, ...scope },
         include: {
           driver: { include: { profile: true } },
           vehicle: true,
