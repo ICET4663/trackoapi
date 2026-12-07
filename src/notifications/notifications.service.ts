@@ -46,6 +46,11 @@ type NotificationRow = {
   createdAt: Date;
 };
 
+// When the current user read a notification: the row's own mark if it was sent to them,
+// otherwise their per-person mark for a role-wide one (falling back to an older shared mark).
+// Needs "Notification" aliased n, left-joined to "NotificationRead" r for this user as $1.
+const READ_AT_FOR_USER = `(case when n."userId" = $1 then n."readAt" else coalesce(r."readAt", n."readAt") end)`;
+
 @Injectable()
 export class NotificationsService {
   private readonly logger = new Logger(NotificationsService.name);
@@ -263,13 +268,49 @@ export class NotificationsService {
   // latter being the normal state for a brand-new account, so most new users saw a fake
   // notification that never happened. A read failure now surfaces as a real error (the
   // frontend already wraps this call in try/catch); a genuinely empty list stays empty.
+  private readTableReady?: Promise<void>;
+
+  // A notification sent to a whole role (every dispatcher, every admin) is one row, so its
+  // own "readAt" could only say that someone in the role had opened it: the first dispatcher
+  // to look marked it read for all the others. Role-wide rows are now marked per person in
+  // "NotificationRead"; "readAt" on the row is used only for notifications sent to one
+  // user, and on older role-wide rows (set before this table) it still counts as read.
+  // Created on first use, like the other newer tables (see CLAUDE.md).
+  private async ensureReadTable() {
+    this.readTableReady ??= (async () => {
+      await this.prisma.$executeRawUnsafe(
+        `create table if not exists "NotificationRead" (
+           "notificationId" text not null references "Notification"("id") on delete cascade,
+           "userId" text not null references "User"("id") on delete cascade,
+           "readAt" timestamp(3) not null default current_timestamp,
+           primary key ("notificationId", "userId")
+         )`,
+      );
+      // The API role bypasses RLS; with no policies, Supabase's public roles get nothing.
+      await this.prisma.$executeRawUnsafe('alter table "NotificationRead" enable row level security');
+      await this.prisma.$executeRawUnsafe('create index if not exists "NotificationRead_userId_idx" on "NotificationRead"("userId")');
+    })().catch((error: unknown) => {
+      this.readTableReady = undefined;
+      throw error;
+    });
+    await this.readTableReady;
+  }
+
+  // This used to fall back to a single fabricated "Trako preview is ready" notification
+  // whenever the read failed OR the user genuinely had zero real notifications - the
+  // latter being the normal state for a brand-new account, so most new users saw a fake
+  // notification that never happened. A read failure now surfaces as a real error (the
+  // frontend already wraps this call in try/catch); a genuinely empty list stays empty.
   async list(userId: string, role: UserRole) {
     try {
+      await this.ensureReadTable();
       const rows = await this.prisma.$queryRawUnsafe<NotificationRow[]>(
-        `select "id", "userId", "role"::text as "role", "title", "body", "tone"::text as "tone", "entity", "entityId", "actionUrl", "readAt", "createdAt"
-         from "Notification"
-         where ("userId" = $1 or "role" = cast($2 as "UserRole"))
-         order by "createdAt" desc
+        `select n."id", n."userId", n."role"::text as "role", n."title", n."body", n."tone"::text as "tone",
+                n."entity", n."entityId", n."actionUrl", ${READ_AT_FOR_USER} as "readAt", n."createdAt"
+         from "Notification" n
+         left join "NotificationRead" r on r."notificationId" = n."id" and r."userId" = $1
+         where (n."userId" = $1 or n."role" = cast($2 as "UserRole"))
+         order by n."createdAt" desc
          limit 100`,
         userId,
         role,
@@ -286,10 +327,12 @@ export class NotificationsService {
   // An honest 0 is a better failure mode: worst case the badge briefly under-reports.
   async unreadCount(userId: string, role: UserRole) {
     try {
+      await this.ensureReadTable();
       const rows = await this.prisma.$queryRawUnsafe<{ count: bigint }[]>(
         `select count(*)::bigint as "count"
-         from "Notification"
-         where ("userId" = $1 or "role" = cast($2 as "UserRole")) and "readAt" is null`,
+         from "Notification" n
+         left join "NotificationRead" r on r."notificationId" = n."id" and r."userId" = $1
+         where (n."userId" = $1 or n."role" = cast($2 as "UserRole")) and ${READ_AT_FOR_USER} is null`,
         userId,
         role,
       );
@@ -303,15 +346,35 @@ export class NotificationsService {
   async markRead(id: string, userId: string, role: UserRole) {
     let rows: NotificationRow[];
     try {
+      await this.ensureReadTable();
+      // Sent to this user: mark the row itself.
       rows = await this.prisma.$queryRawUnsafe<NotificationRow[]>(
         `update "Notification"
          set "readAt" = current_timestamp
-         where "id" = $1 and ("userId" = $2 or "role" = cast($3 as "UserRole"))
+         where "id" = $1 and "userId" = $2
          returning "id", "userId", "role"::text as "role", "title", "body", "tone"::text as "tone", "entity", "entityId", "actionUrl", "readAt", "createdAt"`,
         id,
         userId,
-        role,
       );
+      // Sent to the user's role: mark it for this user only.
+      if (!rows[0]) {
+        rows = await this.prisma.$queryRawUnsafe<NotificationRow[]>(
+          `with target as (
+             select * from "Notification" where "id" = $1 and "role" = cast($3 as "UserRole")
+           ), marked as (
+             insert into "NotificationRead" ("notificationId", "userId", "readAt")
+             select "id", $2, current_timestamp from target
+             on conflict ("notificationId", "userId") do update set "readAt" = "NotificationRead"."readAt"
+             returning "readAt"
+           )
+           select t."id", t."userId", t."role"::text as "role", t."title", t."body", t."tone"::text as "tone",
+                  t."entity", t."entityId", t."actionUrl", coalesce((select "readAt" from marked), t."readAt") as "readAt", t."createdAt"
+           from target t`,
+          id,
+          userId,
+          role,
+        );
+      }
     } catch (error) {
       throw internalError(`Could not mark this notification as read.`, error);
     }
@@ -321,10 +384,19 @@ export class NotificationsService {
 
   async markAllRead(userId: string, role: UserRole) {
     try {
+      await this.ensureReadTable();
       await this.prisma.$queryRawUnsafe(
         `update "Notification"
          set "readAt" = current_timestamp
-         where ("userId" = $1 or "role" = cast($2 as "UserRole")) and "readAt" is null`,
+         where "userId" = $1 and "readAt" is null`,
+        userId,
+      );
+      await this.prisma.$queryRawUnsafe(
+        `insert into "NotificationRead" ("notificationId", "userId", "readAt")
+         select n."id", $1, current_timestamp
+         from "Notification" n
+         where n."role" = cast($2 as "UserRole") and n."userId" is distinct from $1 and n."readAt" is null
+         on conflict ("notificationId", "userId") do nothing`,
         userId,
         role,
       );

@@ -217,7 +217,10 @@ describe('NotificationsService.create notification templates', () => {
 // confirmation, "registered: true" for a token that was never saved) on any DB failure.
 describe('NotificationsService other methods never fake success on failure', () => {
   function buildService(queryRawUnsafe: jest.Mock) {
-    return new NotificationsService({ $queryRawUnsafe: queryRawUnsafe } as unknown as PrismaService);
+    return new NotificationsService({
+      $queryRawUnsafe: queryRawUnsafe,
+      $executeRawUnsafe: jest.fn().mockResolvedValue(0),
+    } as unknown as PrismaService);
   }
 
   it('list() throws a real error instead of a fake preview notification when the read fails', async () => {
@@ -297,5 +300,96 @@ describe('NotificationsService other methods never fake success on failure', () 
       'user-1',
       'ExpoPushToken[device-one]',
     );
+  });
+});
+
+// A notification sent to a whole role is one row; reading it must not mark it read for
+// everyone else in that role.
+describe('NotificationsService read marks are per person for role-wide notifications', () => {
+  const sql = (call: unknown[]) => String(call[0]).replace(/\s+/g, ' ');
+
+  function build(queryRawUnsafe: jest.Mock, executeRawUnsafe = jest.fn().mockResolvedValue(0)) {
+    const service = new NotificationsService({
+      $queryRawUnsafe: queryRawUnsafe,
+      $executeRawUnsafe: executeRawUnsafe,
+    } as unknown as PrismaService);
+    return { service, executeRawUnsafe };
+  }
+
+  const roleRow = {
+    id: 'notif-role', userId: null, role: 'DISPATCHER', title: 'Load needs a driver', body: 'b', tone: 'INFO',
+    entity: null, entityId: null, actionUrl: null, readAt: new Date('2026-12-07T10:00:00Z'), createdAt: new Date('2026-12-07T09:00:00Z'),
+  };
+
+  it('creates the per-person table once, with row-level security on', async () => {
+    const { service, executeRawUnsafe } = build(jest.fn().mockResolvedValue([]));
+
+    await service.list('disp-1', 'DISPATCHER');
+    await service.unreadCount('disp-1', 'DISPATCHER');
+
+    const statements = executeRawUnsafe.mock.calls.map(sql);
+    expect(statements.filter((s) => s.includes('create table if not exists "NotificationRead"'))).toHaveLength(1);
+    expect(statements).toContain('alter table "NotificationRead" enable row level security');
+  });
+
+  it('retries creating the table after a failure instead of failing for ever', async () => {
+    const executeRawUnsafe = jest.fn().mockRejectedValueOnce(new Error('connection reset')).mockResolvedValue(0);
+    const { service } = build(jest.fn().mockResolvedValue([]), executeRawUnsafe);
+
+    await expect(service.list('disp-1', 'DISPATCHER')).rejects.toThrow();
+    await expect(service.list('disp-1', 'DISPATCHER')).resolves.toEqual([]);
+  });
+
+  it("list() and unreadCount() take a role-wide row as read only from this user's own mark", async () => {
+    const queryRawUnsafe = jest.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([{ count: BigInt(2) }]);
+    const { service } = build(queryRawUnsafe);
+
+    await service.list('disp-1', 'DISPATCHER');
+    expect(await service.unreadCount('disp-1', 'DISPATCHER')).toEqual({ unreadCount: 2 });
+
+    for (const call of queryRawUnsafe.mock.calls) {
+      expect(sql(call)).toContain('left join "NotificationRead" r on r."notificationId" = n."id" and r."userId" = $1');
+      expect(sql(call)).toContain('case when n."userId" = $1 then n."readAt" else coalesce(r."readAt", n."readAt") end');
+      expect(call.slice(1)).toEqual(['disp-1', 'DISPATCHER']);
+    }
+  });
+
+  it('markRead() on a role-wide notification records a mark for this user and leaves the row unchanged', async () => {
+    const queryRawUnsafe = jest.fn()
+      .mockResolvedValueOnce([]) // not sent to this user personally
+      .mockResolvedValueOnce([roleRow]);
+    const { service } = build(queryRawUnsafe);
+
+    const record = await service.markRead('notif-role', 'disp-1', 'DISPATCHER');
+
+    expect(record).toMatchObject({ id: 'notif-role', role: 'DISPATCHER', readAt: '2026-12-07T10:00:00.000Z' });
+    const [personal, shared] = queryRawUnsafe.mock.calls.map(sql);
+    expect(personal).toContain('update "Notification" set "readAt" = current_timestamp where "id" = $1 and "userId" = $2');
+    expect(personal).not.toContain('as "UserRole"');
+    expect(shared).toContain('insert into "NotificationRead"');
+    expect(shared).not.toContain('update "Notification"');
+    expect(queryRawUnsafe.mock.calls[1].slice(1)).toEqual(['notif-role', 'disp-1', 'DISPATCHER']);
+  });
+
+  it('markRead() on a notification sent to this user marks the row itself', async () => {
+    const queryRawUnsafe = jest.fn().mockResolvedValueOnce([{ ...roleRow, id: 'notif-me', userId: 'disp-1', role: null }]);
+    const { service } = build(queryRawUnsafe);
+
+    await expect(service.markRead('notif-me', 'disp-1', 'DISPATCHER')).resolves.toMatchObject({ id: 'notif-me' });
+    expect(queryRawUnsafe).toHaveBeenCalledTimes(1);
+  });
+
+  it("markAllRead() marks this user's own rows and adds per-person marks for role-wide ones", async () => {
+    const queryRawUnsafe = jest.fn().mockResolvedValue([]);
+    const { service } = build(queryRawUnsafe);
+
+    await service.markAllRead('disp-1', 'DISPATCHER');
+
+    const [personal, shared] = queryRawUnsafe.mock.calls.map(sql);
+    expect(personal).toContain('update "Notification" set "readAt" = current_timestamp where "userId" = $1 and "readAt" is null');
+    expect(personal).not.toContain('as "UserRole"');
+    expect(shared).toContain('insert into "NotificationRead"');
+    expect(shared).toContain('n."role" = cast($2 as "UserRole") and n."userId" is distinct from $1');
+    expect(shared).toContain('on conflict ("notificationId", "userId") do nothing');
   });
 });
