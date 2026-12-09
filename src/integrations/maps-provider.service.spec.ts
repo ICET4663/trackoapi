@@ -195,6 +195,7 @@ describe('MapsProviderService route pricing', () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       json: jest.fn().mockResolvedValue({
+        status: 'OK',
         results: [{
           place_id: 'place-lagos',
           formatted_address: '12 Marina Road, Lagos, Nigeria',
@@ -206,10 +207,10 @@ describe('MapsProviderService route pricing', () => {
     const result = await createService({ googleKey: 'test-key' }).geocode('6.44686,3.39736');
 
     expect(result.provider).toBe('google');
-    expect(result.result.address).toBe('12 Marina Road, Lagos, Nigeria');
+    expect(result.result?.address).toBe('12 Marina Road, Lagos, Nigeria');
     expect(global.fetch).toHaveBeenCalledWith(expect.objectContaining({
       searchParams: expect.any(URLSearchParams),
-    }));
+    }), expect.objectContaining({ signal: expect.anything() }));
     expect(String((global.fetch as jest.Mock).mock.calls[0][0])).toContain('latlng=6.44686%2C3.39736');
   });
 
@@ -219,9 +220,71 @@ describe('MapsProviderService route pricing', () => {
     const result = await createService({ googleKey: 'test-key' }).geocode('6.44686,3.39736');
 
     expect(result.provider).toBe('coordinate');
-    expect(result.result.latitude).toBe(6.44686);
-    expect(result.result.longitude).toBe(3.39736);
-    expect(result.result.address).toContain('6.44686, 3.39736');
+    expect(result.result?.latitude).toBe(6.44686);
+    expect(result.result?.longitude).toBe(3.39736);
+    expect(result.result?.address).toContain('6.44686, 3.39736');
+  });
+
+  it('searches places with the Places API (New), kept inside Nigeria', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue({
+        places: [
+          { id: 'ikeja', displayName: { text: 'Ikeja' }, formattedAddress: 'Ikeja, Lagos, Nigeria', location: { latitude: 6.6018, longitude: 3.3515 } },
+          { id: 'no-location', displayName: { text: 'Somewhere' }, formattedAddress: 'Nowhere' },
+        ],
+      }),
+    }) as unknown as typeof fetch;
+
+    const result = await createService({ googleKey: 'test-key' }).places('Ikeja', 'user-1');
+
+    expect(result).toEqual({ provider: 'google', results: [expect.objectContaining({ id: 'ikeja', label: 'Ikeja', latitude: 6.6018, longitude: 3.3515 })] });
+    const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(url).toBe('https://places.googleapis.com/v1/places:searchText');
+    expect(JSON.parse(init.body)).toMatchObject({ textQuery: 'Ikeja', regionCode: 'NG', locationRestriction: { rectangle: expect.any(Object) } });
+  });
+
+  it("falls back to the legacy Text Search when the Places API (New) is refused", async () => {
+    global.fetch = jest.fn()
+      .mockResolvedValueOnce({ ok: false, status: 403, json: jest.fn().mockResolvedValue({ error: { message: 'Places API (New) has not been used' } }) })
+      .mockResolvedValueOnce({ ok: true, json: jest.fn().mockResolvedValue({ status: 'OK', results: [{ place_id: 'apapa', name: 'Apapa Port', formatted_address: 'Apapa, Lagos, Nigeria', geometry: { location: { lat: 6.44, lng: 3.36 } } }] }) }) as unknown as typeof fetch;
+
+    const result = await createService({ googleKey: 'test-key' }).places('Apapa port', 'user-1');
+
+    expect(result.provider).toBe('google');
+    expect(result.results[0]).toMatchObject({ id: 'apapa', label: 'Apapa Port' });
+  });
+
+  it("reports Google's own error when every place search is refused", async () => {
+    global.fetch = jest.fn()
+      .mockResolvedValueOnce({ ok: false, status: 403, json: jest.fn().mockResolvedValue({ error: { message: 'API key not valid.' } }) })
+      .mockResolvedValueOnce({ ok: true, json: jest.fn().mockResolvedValue({ status: 'REQUEST_DENIED', error_message: 'This API project is not authorized to use this API.' }) }) as unknown as typeof fetch;
+
+    const result = await createService({ googleKey: 'test-key' }).places('Ikeja', 'user-1');
+
+    expect(result.provider).toBe('mock');
+    expect(result.providerError).toBe('Places API (New): API key not valid.; Places API (legacy): REQUEST_DENIED - This API project is not authorized to use this API.');
+  });
+
+  it('returns no places, not unrelated samples, when Google finds nothing', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({}) }) as unknown as typeof fetch;
+
+    expect(await createService({ googleKey: 'test-key' }).places('Lekki', 'user-1')).toEqual({ provider: 'google', results: [] });
+  });
+
+  it('never pins an address it cannot find in Lekki', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue({ status: 'REQUEST_DENIED', error_message: 'API keys with referer restrictions cannot be used with this API.' }),
+    }) as unknown as typeof fetch;
+
+    const result = await createService({ googleKey: 'test-key' }).geocode('Ikeja', 'user-1');
+
+    expect(result).toEqual({
+      provider: 'none',
+      result: null,
+      providerError: 'Geocoding API: REQUEST_DENIED - API keys with referer restrictions cannot be used with this API.',
+    });
   });
 
   it('uses the persisted rate card for the selected truck type', async () => {

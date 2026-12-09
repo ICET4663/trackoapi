@@ -16,6 +16,17 @@ type PlaceSuggestion = {
   provider: string;
 };
 
+// Trako only moves freight inside Nigeria: search results are kept inside this box.
+const NIGERIA_BOUNDS = { low: { latitude: 4.0, longitude: 2.5 }, high: { latitude: 14.0, longitude: 15.0 } };
+
+// A Google lookup plus Google's own error text when it failed, so a broken key or a
+// disabled API shows up in the response instead of silently falling back to sample data.
+type GoogleLookup<T> = { value: T; error?: string };
+
+function describeError(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 const PREVIEW_PLACES: PlaceSuggestion[] = [
   {
     id: 'preview-lagos-lekki',
@@ -196,9 +207,13 @@ export class MapsProviderService {
   async places(query = '', actorId = 'anonymous') {
     await this.rateLimit.assertAllowed(`maps-places:${actorId}`, { limit: 60, windowMs: 5 * 60 * 1000, label: 'Location search' });
     const key = this.config.get<string>('GOOGLE_MAPS_API_KEY');
+    let providerError: string | undefined;
     if (key && query.trim().length >= 2) {
-      const google = await this.googlePlaces(query, key).catch(() => null);
-      if (google?.length) return { provider: 'google', results: google };
+      const google = await this.googlePlaces(query.trim(), key);
+      if (google.value.length) return { provider: 'google', results: google.value };
+      // Google answered with no match: say so, rather than offering unrelated sample places.
+      if (!google.error) return { provider: 'google', results: [] };
+      providerError = google.error;
     }
 
     const normalized = query.trim().toLowerCase();
@@ -208,18 +223,20 @@ export class MapsProviderService {
         )
       : PREVIEW_PLACES;
 
-    return { provider: 'mock', results: results.slice(0, 8) };
+    return { provider: 'mock', results: results.slice(0, 8), ...(providerError ? { providerError } : {}) };
   }
 
   async geocode(address = '', actorId = 'anonymous') {
     await this.rateLimit.assertAllowed(`maps-geocode:${actorId}`, { limit: 30, windowMs: 5 * 60 * 1000, label: 'Address lookup' });
     const coordinates = this.parseCoordinates(address);
     const key = this.config.get<string>('GOOGLE_MAPS_API_KEY');
+    let providerError: string | undefined;
     if (key && address.trim().length >= 2) {
       const google = coordinates
-        ? await this.googleReverseGeocode(coordinates.latitude, coordinates.longitude, key).catch(() => null)
-        : await this.googleGeocode(address, key).catch(() => null);
-      if (google) return { provider: 'google', result: google };
+        ? await this.googleReverseGeocode(coordinates.latitude, coordinates.longitude, key)
+        : await this.googleGeocode(address, key);
+      if (google.value) return { provider: 'google', result: google.value };
+      providerError = google.error;
     }
 
     if (coordinates) {
@@ -236,15 +253,18 @@ export class MapsProviderService {
           longitude: coordinates.longitude,
           provider: 'coordinate',
         },
+        ...(providerError ? { providerError } : {}),
       };
     }
 
     const normalized = address.trim().toLowerCase();
-    const result =
-      PREVIEW_PLACES.find((place) => `${place.label} ${place.address}`.toLowerCase().includes(normalized)) ??
-      PREVIEW_PLACES[0];
+    // Only a sample place that actually matches. This used to fall back to the first sample
+    // (Lekki Phase 1), so any address Google could not resolve was pinned in Lekki.
+    const result = normalized
+      ? PREVIEW_PLACES.find((place) => `${place.label} ${place.address}`.toLowerCase().includes(normalized)) ?? null
+      : null;
 
-    return { provider: 'mock', result };
+    return { provider: result ? 'mock' : 'none', result, ...(providerError ? { providerError } : {}) };
   }
 
   async routeEstimate(input: RouteEstimateInput, actorId = 'anonymous'): Promise<RouteQuote> {
@@ -521,72 +541,134 @@ export class MapsProviderService {
     return { band: 'LONG_HAUL', multiplier: Number((1 - 0.2 * taper).toFixed(3)) };
   }
 
-  private async googlePlaces(query: string, key: string): Promise<PlaceSuggestion[]> {
-    const url = new URL('https://maps.googleapis.com/maps/api/place/textsearch/json');
-    url.searchParams.set('query', `${query}, Nigeria`);
-    url.searchParams.set('key', key);
-    const response = await fetch(url);
-    const payload = (await response.json()) as {
-      results?: Array<{ place_id: string; name: string; formatted_address: string; geometry?: { location?: { lat: number; lng: number } } }>;
-    };
+  private async googlePlaces(query: string, key: string): Promise<GoogleLookup<PlaceSuggestion[]>> {
+    const errors: string[] = [];
+    // Places API (New). Google no longer lets new projects enable the legacy Places API,
+    // so this is the one most keys can use; the legacy Text Search stays as a fallback.
+    try {
+      const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': key,
+          'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location',
+        },
+        body: JSON.stringify({
+          textQuery: query,
+          regionCode: 'NG',
+          languageCode: 'en',
+          pageSize: 8,
+          locationRestriction: { rectangle: NIGERIA_BOUNDS },
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        places?: Array<{ id: string; displayName?: { text?: string }; formattedAddress?: string; location?: { latitude?: number; longitude?: number } }>;
+        error?: { message?: string; status?: string };
+      } | null;
+      if (response.ok) {
+        const places = (payload?.places ?? [])
+          .filter((place) => Number.isFinite(place.location?.latitude) && Number.isFinite(place.location?.longitude))
+          .map((place) => ({
+            id: place.id,
+            label: place.displayName?.text || place.formattedAddress || query,
+            address: place.formattedAddress ?? '',
+            city: this.cityFromAddress(place.formattedAddress ?? ''),
+            state: '',
+            latitude: place.location!.latitude as number,
+            longitude: place.location!.longitude as number,
+            provider: 'google',
+          }));
+        return { value: places };
+      }
+      errors.push(`Places API (New): ${payload?.error?.message ?? `HTTP ${response.status}`}`);
+    } catch (error) {
+      errors.push(`Places API (New): ${describeError(error)}`);
+    }
 
-    return (payload.results ?? []).slice(0, 8).map((item) => ({
-      id: item.place_id,
-      label: item.name,
-      address: item.formatted_address,
-      city: this.cityFromAddress(item.formatted_address),
-      state: '',
-      latitude: item.geometry?.location?.lat ?? 0,
-      longitude: item.geometry?.location?.lng ?? 0,
-      provider: 'google',
-    }));
+    try {
+      const url = new URL('https://maps.googleapis.com/maps/api/place/textsearch/json');
+      url.searchParams.set('query', `${query}, Nigeria`);
+      url.searchParams.set('region', 'ng');
+      url.searchParams.set('key', key);
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const payload = (await response.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: Array<{ place_id: string; name: string; formatted_address: string; geometry?: { location?: { lat: number; lng: number } } }>;
+      };
+      if (payload.status === 'OK' || payload.status === 'ZERO_RESULTS') {
+        return {
+          value: (payload.results ?? [])
+            .filter((item) => Number.isFinite(item.geometry?.location?.lat) && Number.isFinite(item.geometry?.location?.lng))
+            .slice(0, 8)
+            .map((item) => ({
+              id: item.place_id,
+              label: item.name,
+              address: item.formatted_address,
+              city: this.cityFromAddress(item.formatted_address),
+              state: '',
+              latitude: item.geometry!.location!.lat,
+              longitude: item.geometry!.location!.lng,
+              provider: 'google',
+            })),
+        };
+      }
+      errors.push(`Places API (legacy): ${[payload.status, payload.error_message].filter(Boolean).join(' - ') || `HTTP ${response.status}`}`);
+    } catch (error) {
+      errors.push(`Places API (legacy): ${describeError(error)}`);
+    }
+    return { value: [], error: errors.join('; ') };
   }
 
-  private async googleGeocode(address: string, key: string): Promise<PlaceSuggestion | null> {
+  private async googleGeocode(address: string, key: string): Promise<GoogleLookup<PlaceSuggestion | null>> {
     const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
     url.searchParams.set('address', `${address}, Nigeria`);
+    url.searchParams.set('region', 'ng');
     url.searchParams.set('key', key);
-    const response = await fetch(url);
-    const payload = (await response.json()) as {
-      results?: Array<{ place_id: string; formatted_address: string; geometry?: { location?: { lat: number; lng: number } } }>;
-    };
-    const result = payload.results?.[0];
-    if (!result) return null;
-
-    return {
-      id: result.place_id,
-      label: this.cityFromAddress(result.formatted_address),
-      address: result.formatted_address,
-      city: this.cityFromAddress(result.formatted_address),
-      state: '',
-      latitude: result.geometry?.location?.lat ?? 0,
-      longitude: result.geometry?.location?.lng ?? 0,
-      provider: 'google',
-    };
+    return this.geocodeRequest(url);
   }
 
-  private async googleReverseGeocode(latitude: number, longitude: number, key: string): Promise<PlaceSuggestion | null> {
+  private async googleReverseGeocode(latitude: number, longitude: number, key: string): Promise<GoogleLookup<PlaceSuggestion | null>> {
     const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
     url.searchParams.set('latlng', `${latitude},${longitude}`);
     url.searchParams.set('result_type', 'street_address|route|premise|sublocality|locality');
     url.searchParams.set('key', key);
-    const response = await fetch(url);
-    const payload = (await response.json()) as {
-      results?: Array<{ place_id: string; formatted_address: string; geometry?: { location?: { lat: number; lng: number } } }>;
-    };
-    const result = payload.results?.[0];
-    if (!result) return null;
+    const lookup = await this.geocodeRequest(url);
+    // Keep the exact point the person chose; Google's answer only names it.
+    return lookup.value ? { value: { ...lookup.value, latitude, longitude } } : lookup;
+  }
 
-    return {
-      id: result.place_id,
-      label: this.cityFromAddress(result.formatted_address),
-      address: result.formatted_address,
-      city: this.cityFromAddress(result.formatted_address),
-      state: '',
-      latitude: result.geometry?.location?.lat ?? latitude,
-      longitude: result.geometry?.location?.lng ?? longitude,
-      provider: 'google',
-    };
+  private async geocodeRequest(url: URL): Promise<GoogleLookup<PlaceSuggestion | null>> {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const payload = (await response.json()) as {
+        status?: string;
+        error_message?: string;
+        results?: Array<{ place_id: string; formatted_address: string; geometry?: { location?: { lat: number; lng: number } } }>;
+      };
+      const result = payload.results?.[0];
+      const lat = result?.geometry?.location?.lat;
+      const lng = result?.geometry?.location?.lng;
+      if (payload.status === 'OK' && result && Number.isFinite(lat) && Number.isFinite(lng)) {
+        return {
+          value: {
+            id: result.place_id,
+            label: this.cityFromAddress(result.formatted_address),
+            address: result.formatted_address,
+            city: this.cityFromAddress(result.formatted_address),
+            state: '',
+            latitude: lat as number,
+            longitude: lng as number,
+            provider: 'google',
+          },
+        };
+      }
+      if (payload.status === 'ZERO_RESULTS') return { value: null };
+      return { value: null, error: `Geocoding API: ${[payload.status, payload.error_message].filter(Boolean).join(' - ') || `HTTP ${response.status}`}` };
+    } catch (error) {
+      return { value: null, error: `Geocoding API: ${describeError(error)}` };
+    }
   }
 
   private parseCoordinates(value: string) {
