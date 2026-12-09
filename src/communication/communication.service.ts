@@ -453,17 +453,25 @@ export class CommunicationService {
         dto.languageHint,
       );
       if (result?.transcript) {
-        const english =
+        const translation =
           result.detectedLanguage && result.detectedLanguage !== "en"
             ? await this.translationProvider
-                .translate(result.transcript, "en", result.detectedLanguage)
-                .catch(() => null)
+                .translateWithReason(result.transcript, "en", result.detectedLanguage)
+                .catch((error: unknown) => ({
+                  result: null,
+                  reason: error instanceof Error ? error.message : String(error),
+                }))
             : null;
+        const english = translation?.result ?? null;
         return {
           transcript: english?.translatedText ?? result.transcript,
           sourceTranscript: english ? result.transcript : undefined,
           detectedLanguage: result.detectedLanguage,
           translatedToEnglish: Boolean(english),
+          // Heard, but not translated: say why instead of silently showing only the original.
+          ...(translation && !english
+            ? { translationUnavailableReason: `English translation failed: ${translation.reason ?? "no translation returned"}` }
+            : {}),
           durationSeconds: dto.durationSeconds,
         };
       }

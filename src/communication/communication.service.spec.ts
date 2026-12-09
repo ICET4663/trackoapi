@@ -496,6 +496,12 @@ describe("CommunicationService.transcribeVoiceNote", () => {
   ) {
     const translationProvider = {
       translate,
+      translateWithReason: jest.fn(async (...args: unknown[]) => {
+        const outcome = (await translate(...args)) as { translatedText: string } | { failed: string } | null;
+        return outcome && "failed" in outcome
+          ? { result: null, reason: outcome.failed }
+          : { result: outcome ?? null };
+      }),
       transcribe,
       status: jest
         .fn()
@@ -558,6 +564,24 @@ describe("CommunicationService.transcribeVoiceNote", () => {
       detectedLanguage: "ig",
       translatedToEnglish: true,
     });
+  });
+
+  it("keeps the original transcript and says why when the English translation fails", async () => {
+    const transcribe = jest.fn().mockResolvedValue({ transcript: "E kaaro", detectedLanguage: "yo" });
+    const translate = jest.fn().mockResolvedValue({ failed: "Cloud Translation API has not been used in project" });
+    const service = buildService(transcribe, { transcriptionEnabled: true }, translate);
+
+    const result = await service.transcribeVoiceNote({
+      durationSeconds: 3, base64: "AAAA", mimeType: "audio/webm", languageHint: "yo",
+    } as never);
+
+    expect(result).toMatchObject({
+      transcript: "E kaaro",
+      detectedLanguage: "yo",
+      translatedToEnglish: false,
+      translationUnavailableReason: "English translation failed: Cloud Translation API has not been used in project",
+    });
+    expect((result as { sourceTranscript?: string }).sourceTranscript).toBeUndefined();
   });
 
   it("returns an honest unavailable reason, not a fake transcript, when unconfigured", async () => {

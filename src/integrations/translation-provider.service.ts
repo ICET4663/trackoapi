@@ -68,8 +68,23 @@ export class TranslationProviderService {
     translatedText: string;
     detectedSourceLanguage?: string;
   } | null> {
+    const { result } = await this.translateWithReason(text, targetLanguage, sourceLanguage);
+    return result;
+  }
+
+  // Same as translate(), but on failure `reason` carries Google's own error text, so a
+  // voice note can say why its English translation is missing (Vercel logs are not at hand).
+  async translateWithReason(
+    text: string,
+    targetLanguage: string,
+    sourceLanguage?: string,
+  ): Promise<{
+    result: { translatedText: string; detectedSourceLanguage?: string } | null;
+    reason?: string;
+  }> {
     const trimmed = text.trim();
-    if (!trimmed || !isSupportedLanguage(targetLanguage)) return null;
+    if (!trimmed || !isSupportedLanguage(targetLanguage)) return { result: null };
+    const reasons: string[] = [];
 
     // Prefer Translation v3 with the same service account used by Chirp. This avoids
     // coupling voice translation to a browser/Maps-restricted API key. Keep v2 as a
@@ -82,11 +97,14 @@ export class TranslationProviderService {
         sourceLanguage,
         credentials,
       );
-      if (authenticated) return authenticated;
+      if (authenticated.result) return { result: authenticated.result };
+      reasons.push(`service account: ${authenticated.reason}`);
     }
 
     const apiKey = this.config.get<string>("GOOGLE_CLOUD_API_KEY");
-    if (!apiKey) return null;
+    if (!apiKey) {
+      return { result: null, reason: reasons.join("; ") || "translation is not configured" };
+    }
 
     try {
       const response = await fetch(
@@ -115,20 +133,22 @@ export class TranslationProviderService {
       } | null;
       const translation = payload?.data?.translations?.[0];
       if (!response.ok || !translation?.translatedText) {
-        this.logger.warn(
-          `translate() failed: ${payload?.error?.message ?? response.statusText}`,
-        );
-        return null;
+        const reason = payload?.error?.message ?? `HTTP ${response.status} ${response.statusText}`;
+        this.logger.warn(`translate() failed: ${reason}`);
+        reasons.push(`API key: ${reason}`);
+        return { result: null, reason: reasons.join("; ") };
       }
       return {
-        translatedText: translation.translatedText,
-        detectedSourceLanguage: translation.detectedSourceLanguage,
+        result: {
+          translatedText: translation.translatedText,
+          detectedSourceLanguage: translation.detectedSourceLanguage,
+        },
       };
     } catch (error) {
-      this.logger.warn(
-        `translate() threw: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return null;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`translate() threw: ${reason}`);
+      reasons.push(`API key: ${reason}`);
+      return { result: null, reason: reasons.join("; ") };
     }
   }
 
@@ -138,9 +158,9 @@ export class TranslationProviderService {
     sourceLanguage: string | undefined,
     credentials: { projectId: string; clientEmail: string; privateKey: string },
   ): Promise<{
-    translatedText: string;
-    detectedSourceLanguage?: string;
-  } | null> {
+    result: { translatedText: string; detectedSourceLanguage?: string } | null;
+    reason?: string;
+  }> {
     try {
       const auth = new GoogleAuth({
         credentials: {
@@ -151,7 +171,7 @@ export class TranslationProviderService {
         scopes: ["https://www.googleapis.com/auth/cloud-platform"],
       });
       const accessToken = await auth.getAccessToken();
-      if (!accessToken) return null;
+      if (!accessToken) return { result: null, reason: "empty access token" };
 
       const response = await fetch(
         `https://translation.googleapis.com/v3/projects/${encodeURIComponent(credentials.projectId)}:translateText`,
@@ -181,20 +201,20 @@ export class TranslationProviderService {
       } | null;
       const translation = payload?.translations?.[0];
       if (!response.ok || !translation?.translatedText?.trim()) {
-        this.logger.warn(
-          `translateV3() failed: ${payload?.error?.message ?? response.statusText}`,
-        );
-        return null;
+        const reason = payload?.error?.message ?? `HTTP ${response.status} ${response.statusText}`;
+        this.logger.warn(`translateV3() failed: ${reason}`);
+        return { result: null, reason };
       }
       return {
-        translatedText: translation.translatedText,
-        detectedSourceLanguage: translation.detectedLanguageCode,
+        result: {
+          translatedText: translation.translatedText,
+          detectedSourceLanguage: translation.detectedLanguageCode,
+        },
       };
     } catch (error) {
-      this.logger.warn(
-        `translateV3() threw: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return null;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`translateV3() threw: ${reason}`);
+      return { result: null, reason };
     }
   }
 
