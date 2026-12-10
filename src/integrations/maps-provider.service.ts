@@ -724,7 +724,7 @@ export class MapsProviderService {
   private fromPhoton(feature: PhotonFeature): PlaceSuggestion | null {
     const props = feature.properties ?? {};
     const [longitude, latitude] = feature.geometry?.coordinates ?? [];
-    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || (props.countrycode && props.countrycode !== 'NG')) return null;
+    if (typeof latitude !== 'number' || typeof longitude !== 'number' || !Number.isFinite(latitude) || !Number.isFinite(longitude) || (props.countrycode && props.countrycode !== 'NG')) return null;
     const street = [props.housenumber, props.street].filter(Boolean).join(' ');
     const city = props.city ?? props.county ?? props.district ?? '';
     const label = props.name ?? (street || city || 'Address');
