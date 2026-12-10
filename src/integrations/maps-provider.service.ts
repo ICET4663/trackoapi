@@ -23,6 +23,30 @@ const NIGERIA_BOUNDS = { low: { latitude: 4.0, longitude: 2.5 }, high: { latitud
 // disabled API shows up in the response instead of silently falling back to sample data.
 type GoogleLookup<T> = { value: T; error?: string };
 
+// Free OpenStreetMap services used only when Google fails (e.g. billing off on the key's
+// project), so people can still find real addresses and get road distances. Both are
+// public, fair-use services: requests are already rate-limited per person above.
+const PHOTON_URL = 'https://photon.komoot.io';
+const OSRM_URL = 'https://router.project-osrm.org';
+const OSM_HEADERS = { 'User-Agent': 'TrakoLogistics/1.0 (+https://www.trako.com.ng)' };
+
+type PhotonFeature = {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    name?: string;
+    housenumber?: string;
+    street?: string;
+    district?: string;
+    city?: string;
+    county?: string;
+    state?: string;
+    country?: string;
+    countrycode?: string;
+  };
+};
+
 function describeError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -216,6 +240,12 @@ export class MapsProviderService {
       providerError = google.error;
     }
 
+    if (this.osmFallbackEnabled() && query.trim().length >= 2) {
+      const osm = await this.osmPlaces(query.trim());
+      if (osm.value.length) return { provider: 'openstreetmap', results: osm.value, ...(providerError ? { providerError } : {}) };
+      if (osm.error) providerError = [providerError, osm.error].filter(Boolean).join('; ');
+    }
+
     const normalized = query.trim().toLowerCase();
     const results = normalized
       ? PREVIEW_PLACES.filter((place) =>
@@ -237,6 +267,14 @@ export class MapsProviderService {
         : await this.googleGeocode(address, key);
       if (google.value) return { provider: 'google', result: google.value };
       providerError = google.error;
+    }
+
+    if (this.osmFallbackEnabled() && address.trim().length >= 2) {
+      const osm = coordinates
+        ? await this.osmReverse(coordinates.latitude, coordinates.longitude)
+        : await this.osmPlaces(address.trim(), 1).then((lookup) => ({ value: lookup.value[0] ?? null, error: lookup.error }));
+      if (osm.value) return { provider: 'openstreetmap', result: osm.value, ...(providerError ? { providerError } : {}) };
+      if (osm.error) providerError = [providerError, osm.error].filter(Boolean).join('; ');
     }
 
     if (coordinates) {
@@ -282,14 +320,18 @@ export class MapsProviderService {
           googleKey,
         ).catch(() => null)
       : null;
+    const osmRoute = !liveRoute && this.osmFallbackEnabled() && [originLatitude, originLongitude, destinationLatitude, destinationLongitude].every(Number.isFinite)
+      ? await this.osmRoute(originLatitude, originLongitude, destinationLatitude, destinationLongitude)
+      : null;
+    const roadRoute = liveRoute ?? osmRoute;
     const straightKm = this.distanceKm(
       originLatitude,
       originLongitude,
       destinationLatitude,
       destinationLongitude,
     );
-    const distanceKm = liveRoute?.distanceKm ?? Math.max(1, straightKm * ROAD_FACTOR);
-    const durationMinutes = liveRoute?.durationMinutes ?? Math.max(30, Math.round((distanceKm / AVERAGE_SPEED_KMH) * 60));
+    const distanceKm = roadRoute?.distanceKm ?? Math.max(1, straightKm * ROAD_FACTOR);
+    const durationMinutes = roadRoute?.durationMinutes ?? Math.max(30, Math.round((distanceKm / AVERAGE_SPEED_KMH) * 60));
     const profile = this.truckProfile(normalizedInput.truckType, adjustments);
     const safeWeight = normalizedInput.weightTons;
     const safeVolume = normalizedInput.volumeM3;
@@ -332,12 +374,12 @@ export class MapsProviderService {
     const roundedDistanceKm = Number(distanceKm.toFixed(1));
 
     const quote: RouteQuoteCore = {
-      provider: liveRoute ? 'google' : 'coordinate',
+      provider: liveRoute ? 'google' : osmRoute ? 'openstreetmap' : 'coordinate',
       distanceKm: roundedDistanceKm,
       durationMinutes,
       quotedPriceKobo,
       currency: 'NGN',
-      pricingMode: liveRoute ? 'live_road_route' : 'coordinate_estimate',
+      pricingMode: roadRoute ? 'live_road_route' : 'coordinate_estimate',
       pricingVersion: PRICING_VERSION,
       quoteValidMinutes: adjustments.pricingQuoteValidityMinutes,
       pricingBreakdown: {
@@ -359,8 +401,8 @@ export class MapsProviderService {
         tollAllowanceKobo: tollAllowanceNgn * 100,
         demandSurgeKobo: demandSurgeNgn * 100,
         operatingPerKmKobo: profile.operatingPerKmNgn * 100,
-        roadFactor: liveRoute ? 1 : ROAD_FACTOR,
-        routeSource: liveRoute ? 'google_routes' : 'coordinate_factor',
+        roadFactor: roadRoute ? 1 : ROAD_FACTOR,
+        routeSource: liveRoute ? 'google_routes' : osmRoute ? 'osrm_road_route' : 'coordinate_factor',
         averageSpeedKmh: AVERAGE_SPEED_KMH,
         weightTons: safeWeight,
         truckMultiplier: 1,
@@ -509,9 +551,13 @@ export class MapsProviderService {
   // planned route on trip maps. Null when Maps is not configured or Google has no route.
   async roadRoute(origin: { latitude: number; longitude: number }, destination: { latitude: number; longitude: number }) {
     const key = this.config.get<string>('GOOGLE_MAPS_API_KEY');
-    if (!key) return null;
-    const route = await this.googleRoute(origin.latitude, origin.longitude, destination.latitude, destination.longitude, key)
-      .catch(() => null);
+    const google = key
+      ? await this.googleRoute(origin.latitude, origin.longitude, destination.latitude, destination.longitude, key).catch(() => null)
+      : null;
+    // OSRM's polyline uses the same encoding (precision 5) as Google's, so trip maps draw it as is.
+    const route = google?.encodedPolyline || !this.osmFallbackEnabled()
+      ? google
+      : await this.osmRoute(origin.latitude, origin.longitude, destination.latitude, destination.longitude, true);
     if (!route?.encodedPolyline) return null;
     return { encodedPolyline: route.encodedPolyline, distanceKm: route.distanceKm, durationMinutes: route.durationMinutes };
   }
@@ -668,6 +714,93 @@ export class MapsProviderService {
       return { value: null, error: `Geocoding API: ${[payload.status, payload.error_message].filter(Boolean).join(' - ') || `HTTP ${response.status}`}` };
     } catch (error) {
       return { value: null, error: `Geocoding API: ${describeError(error)}` };
+    }
+  }
+
+  private osmFallbackEnabled() {
+    return this.config.get<string>('MAPS_OSM_FALLBACK') !== 'false';
+  }
+
+  private fromPhoton(feature: PhotonFeature): PlaceSuggestion | null {
+    const props = feature.properties ?? {};
+    const [longitude, latitude] = feature.geometry?.coordinates ?? [];
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || (props.countrycode && props.countrycode !== 'NG')) return null;
+    const street = [props.housenumber, props.street].filter(Boolean).join(' ');
+    const city = props.city ?? props.county ?? props.district ?? '';
+    const label = props.name ?? (street || city || 'Address');
+    const parts = [label === street ? null : street, props.district && props.district !== city ? props.district : null, city, props.state, 'Nigeria']
+      .filter((part): part is string => Boolean(part) && part !== label);
+    return {
+      id: `osm-${props.osm_type ?? 'X'}${props.osm_id ?? `${latitude.toFixed(5)},${longitude.toFixed(5)}`}`,
+      label,
+      address: [label, ...parts].join(', '),
+      city,
+      state: props.state ?? '',
+      latitude,
+      longitude,
+      provider: 'openstreetmap',
+    };
+  }
+
+  private async osmPlaces(query: string, limit = 8): Promise<GoogleLookup<PlaceSuggestion[]>> {
+    try {
+      const url = new URL(`${PHOTON_URL}/api/`);
+      url.searchParams.set('q', query);
+      url.searchParams.set('limit', String(limit + 4));
+      url.searchParams.set('lang', 'en');
+      const { low, high } = NIGERIA_BOUNDS;
+      url.searchParams.set('bbox', `${low.longitude},${low.latitude},${high.longitude},${high.latitude}`);
+      const response = await fetch(url, { headers: OSM_HEADERS, signal: AbortSignal.timeout(5000) });
+      if (!response.ok) return { value: [], error: `OpenStreetMap search: HTTP ${response.status}` };
+      const payload = (await response.json()) as { features?: PhotonFeature[] };
+      const seen = new Set<string>();
+      const places = (payload.features ?? [])
+        .map((feature) => this.fromPhoton(feature))
+        .filter((place): place is PlaceSuggestion => {
+          if (!place || seen.has(place.address)) return false;
+          seen.add(place.address);
+          return true;
+        });
+      return { value: places.slice(0, limit) };
+    } catch (error) {
+      return { value: [], error: `OpenStreetMap search: ${describeError(error)}` };
+    }
+  }
+
+  private async osmReverse(latitude: number, longitude: number): Promise<GoogleLookup<PlaceSuggestion | null>> {
+    try {
+      const url = new URL(`${PHOTON_URL}/reverse`);
+      url.searchParams.set('lat', String(latitude));
+      url.searchParams.set('lon', String(longitude));
+      url.searchParams.set('lang', 'en');
+      const response = await fetch(url, { headers: OSM_HEADERS, signal: AbortSignal.timeout(5000) });
+      if (!response.ok) return { value: null, error: `OpenStreetMap lookup: HTTP ${response.status}` };
+      const payload = (await response.json()) as { features?: PhotonFeature[] };
+      const place = payload.features?.[0] ? this.fromPhoton(payload.features[0]) : null;
+      // Keep the exact point the person chose; the lookup only names it.
+      return { value: place ? { ...place, latitude, longitude } : null };
+    } catch (error) {
+      return { value: null, error: `OpenStreetMap lookup: ${describeError(error)}` };
+    }
+  }
+
+  private async osmRoute(lat1: number, lon1: number, lat2: number, lon2: number, withPolyline = false) {
+    try {
+      const overview = withPolyline ? 'overview=full&geometries=polyline' : 'overview=false';
+      const url = `${OSRM_URL}/route/v1/driving/${lon1},${lat1};${lon2},${lat2}?${overview}`;
+      const response = await fetch(url, { headers: OSM_HEADERS, signal: AbortSignal.timeout(6000) });
+      if (!response.ok) return null;
+      const payload = (await response.json()) as { code?: string; routes?: Array<{ distance?: number; duration?: number; geometry?: string }> };
+      const route = payload.routes?.[0];
+      if (payload.code !== 'Ok' || !route || !Number.isFinite(route.distance) || !Number.isFinite(route.duration)) return null;
+      return {
+        distanceKm: Number(Math.max(1, (route.distance as number) / 1000).toFixed(1)),
+        // OSRM assumes car speeds; loaded trucks are slower, so allow 30% more time.
+        durationMinutes: Math.max(30, Math.round(((route.duration as number) / 60) * 1.3)),
+        encodedPolyline: typeof route.geometry === 'string' ? route.geometry : null,
+      };
+    } catch {
+      return null;
     }
   }
 

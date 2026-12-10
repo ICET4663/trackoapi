@@ -12,9 +12,14 @@ describe('MapsProviderService route pricing', () => {
     jest.restoreAllMocks();
   });
 
-  function createService(options: { googleKey?: string; settings?: Array<{ key: string; value: string }>; rateLimit?: RateLimitService } = {}) {
+  // The OpenStreetMap fallback is off unless a test turns it on, so no test reaches the network.
+  function createService(options: { googleKey?: string; osm?: boolean; settings?: Array<{ key: string; value: string }>; rateLimit?: RateLimitService } = {}) {
     const config = {
-      get: jest.fn((key: string) => key === 'GOOGLE_MAPS_API_KEY' ? options.googleKey : undefined),
+      get: jest.fn((key: string) => {
+        if (key === 'GOOGLE_MAPS_API_KEY') return options.googleKey;
+        if (key === 'MAPS_OSM_FALLBACK') return options.osm ? undefined : 'false';
+        return undefined;
+      }),
     } as unknown as ConfigService;
     const prisma = {
       platformSetting: {
@@ -287,6 +292,89 @@ describe('MapsProviderService route pricing', () => {
     });
   });
 
+  const photonIkeja = {
+    features: [
+      { geometry: { coordinates: [3.358, 6.614] }, properties: { osm_type: 'W', osm_id: 1, name: 'Ikeja City Mall', street: 'Obafemi Awolowo Way', city: 'Ikeja', state: 'Lagos', countrycode: 'NG' } },
+      { geometry: { coordinates: [3.357, 6.615] }, properties: { osm_type: 'N', osm_id: 2, name: 'Ikeja City Mall', street: 'Obafemi Awolowo Way', city: 'Ikeja', state: 'Lagos', countrycode: 'NG' } },
+      { geometry: { coordinates: [2.6, 6.4] }, properties: { osm_type: 'N', osm_id: 3, name: 'Ikeja Hotel', city: 'Cotonou', countrycode: 'BJ' } },
+    ],
+  };
+
+  it('finds real places on OpenStreetMap when Google refuses the key', async () => {
+    const fetchMock = jest.fn()
+      .mockResolvedValueOnce({ ok: false, status: 403, json: jest.fn().mockResolvedValue({ error: { message: 'Billing off.' } }) })
+      .mockResolvedValueOnce({ ok: true, json: jest.fn().mockResolvedValue({ status: 'REQUEST_DENIED', error_message: 'Enable Billing.' }) })
+      .mockResolvedValueOnce({ ok: true, json: jest.fn().mockResolvedValue(photonIkeja) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await createService({ googleKey: 'test-key', osm: true }).places('Ikeja City Mall', 'user-1');
+
+    expect(result.provider).toBe('openstreetmap');
+    // Same place listed twice is shown once; a place outside Nigeria is dropped.
+    expect(result.results).toEqual([{
+      id: 'osm-W1',
+      label: 'Ikeja City Mall',
+      address: 'Ikeja City Mall, Obafemi Awolowo Way, Ikeja, Lagos, Nigeria',
+      city: 'Ikeja',
+      state: 'Lagos',
+      latitude: 6.614,
+      longitude: 3.358,
+      provider: 'openstreetmap',
+    }]);
+    expect(result.providerError).toContain('Enable Billing.');
+    const photonUrl = String(fetchMock.mock.calls[2][0]);
+    expect(photonUrl).toContain('photon.komoot.io');
+    expect(photonUrl).toContain('bbox=2.5%2C4%2C15%2C14');
+  });
+
+  it('geocodes a typed address on OpenStreetMap when there is no Google key', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue(photonIkeja) }) as unknown as typeof fetch;
+
+    const result = await createService({ osm: true }).geocode('Ikeja City Mall', 'user-1');
+
+    expect(result).toMatchObject({ provider: 'openstreetmap', result: { label: 'Ikeja City Mall', latitude: 6.614, longitude: 3.358 } });
+  });
+
+  it('names a dropped pin on OpenStreetMap but keeps the exact point', async () => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: jest.fn().mockResolvedValue({ features: [{ geometry: { coordinates: [3.3512, 6.6021] }, properties: { name: 'Tinuade Street', district: 'Oregun', city: 'Ikeja', state: 'Lagos', countrycode: 'NG' } }] }),
+    }) as unknown as typeof fetch;
+
+    const result = await createService({ osm: true }).geocode('6.6018,3.3515', 'user-1');
+
+    expect(result).toMatchObject({ provider: 'openstreetmap', result: { label: 'Tinuade Street', address: 'Tinuade Street, Oregun, Ikeja, Lagos, Nigeria', latitude: 6.6018, longitude: 3.3515 } });
+  });
+
+  it('prices on the OSRM road distance when Google routing is unavailable', async () => {
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ code: 'Ok', routes: [{ distance: 116939, duration: 5032 }] }) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const quote = await createService({ osm: true }).routeEstimate({ ...routeInput, destinationLatitude: 7.3878, destinationLongitude: 3.8792 }, 'user-1');
+
+    expect(String(fetchMock.mock.calls[0][0])).toContain('router.project-osrm.org/route/v1/driving/3.3792,6.5244;3.8792,7.3878');
+    expect(quote).toMatchObject({ provider: 'openstreetmap', pricingMode: 'live_road_route', distanceKm: 116.9, durationMinutes: 109 });
+    expect(quote.pricingBreakdown).toMatchObject({ roadFactor: 1, routeSource: 'osrm_road_route' });
+  });
+
+  it('falls back to the straight-line estimate when OSRM is down too', async () => {
+    global.fetch = jest.fn().mockRejectedValue(new Error('timeout')) as unknown as typeof fetch;
+
+    const quote = await createService({ osm: true }).routeEstimate(routeInput, 'user-1');
+
+    expect(quote).toMatchObject({ provider: 'coordinate', pricingMode: 'coordinate_estimate' });
+  });
+
+  it('draws trip maps with the OSRM route when Google has none', async () => {
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ code: 'Ok', routes: [{ distance: 120400, duration: 5400, geometry: '_p~iF~ps|U' }] }) });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const route = await createService({ osm: true }).roadRoute({ latitude: 6.6, longitude: 3.35 }, { latitude: 7.38, longitude: 3.95 });
+
+    expect(route).toEqual({ encodedPolyline: '_p~iF~ps|U', distanceKm: 120.4, durationMinutes: 117 });
+    expect(String(fetchMock.mock.calls[0][0])).toContain('geometries=polyline');
+  });
+
   it('uses the persisted rate card for the selected truck type', async () => {
     const quote = await createService({
       settings: [
@@ -401,7 +489,7 @@ describe('MapsProviderService paid-endpoint rate limiting', () => {
   };
 
   function createService(rateLimit: RateLimitService) {
-    const config = { get: jest.fn().mockReturnValue(undefined) } as unknown as ConfigService;
+    const config = { get: jest.fn((key: string) => (key === 'MAPS_OSM_FALLBACK' ? 'false' : undefined)) } as unknown as ConfigService;
     const prisma = { platformSetting: { findMany: jest.fn().mockResolvedValue([]) } } as unknown as PrismaService;
     return new MapsProviderService(config, prisma, rateLimit);
   }
