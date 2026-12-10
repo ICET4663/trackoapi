@@ -11,7 +11,7 @@
 const fs = require('fs');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const ACCOUNTS = {
   CUSTOMER: process.env.SIM_CUSTOMER_EMAIL || 'customer@tracko.ng',
   DRIVER: process.env.SIM_DRIVER_EMAIL || 'driver@tracko.ng',

@@ -30,7 +30,7 @@ async function login(identifier, role) {
     };
   }
 
-  const password = process.env.SMOKE_PASSWORD || process.env.SMOKE_CUSTOMER_PASSWORD || 'password123';
+  const password = process.env.SMOKE_PASSWORD || process.env.SMOKE_CUSTOMER_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
   try {
     return await request('/v1/auth/login', {
       method: 'POST',

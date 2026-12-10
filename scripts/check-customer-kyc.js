@@ -8,7 +8,7 @@
 //   API_BASE_URL=https://trackoapi.vercel.app node scripts/check-customer-kyc.js
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const CUSTOMER_EMAIL = process.env.SIM_CUSTOMER_EMAIL || 'customer@tracko.ng';
 const ADMIN_EMAIL = process.env.SIM_ADMIN_EMAIL || 'admin@tracko.ng';
 

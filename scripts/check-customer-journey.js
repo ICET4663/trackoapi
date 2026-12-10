@@ -14,7 +14,7 @@ const { fetchWithRetry } = require('./lib/retry-fetch');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
 const SHIPMENT_ID = process.env.SIM_SHIPMENT_ID?.trim();
-const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const LIVE_STEPS = ['DRIVER_EN_ROUTE', 'ARRIVED_PICKUP', 'PICKED_UP', 'IN_TRANSIT', 'ARRIVED_DESTINATION'];
 
 const results = [];

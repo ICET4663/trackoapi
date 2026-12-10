@@ -18,7 +18,7 @@ const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').repla
 const SHIPMENT_ID = process.env.SIM_SHIPMENT_ID?.trim();
 const STEPS = Math.max(2, Number(process.env.SIM_STEPS) || 12);
 const INTERVAL_MS = Math.max(1, Number(process.env.SIM_INTERVAL_SECONDS) || 5) * 1000;
-const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 // Lagos: Ikeja to Victoria Island, used when the shipment has no stored coordinates.
 const FALLBACK_ROUTE = { from: [6.6018, 3.3515], to: [6.4281, 3.4219] };
 

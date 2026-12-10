@@ -1,5 +1,5 @@
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const DEFAULT_PASSWORD = process.env.SMOKE_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SMOKE_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE_URL}${path}`, {

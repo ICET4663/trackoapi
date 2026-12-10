@@ -13,7 +13,7 @@ const { assertTestPayments } = require('./lib/test-payments-guard');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
 const SHIPMENT_ID = process.env.SIM_SHIPMENT_ID?.trim();
-const PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 
 const results = [];
 function check(id, name, ok, detail = '') {

@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcryptjs';
 import { DemoBootstrapController } from './demo-bootstrap.controller';
@@ -35,7 +35,7 @@ describe('DemoBootstrapController', () => {
   });
 
   it('creates assignment-ready demo fixtures and canonical portal links', async () => {
-    const result = await controller.bootstrapStaff('bootstrap-secret', { password: 'password123' });
+    const result = await controller.bootstrapStaff('bootstrap-secret', { password: 'a-long-demo-password-for-tests' });
 
     expect(result.ok).toBe(true);
     expect(result.users).toHaveLength(6);
@@ -71,6 +71,12 @@ describe('DemoBootstrapController', () => {
 
   it('rejects an invalid bootstrap secret', async () => {
     await expect(controller.bootstrapStaff('wrong-secret', {})).rejects.toBeInstanceOf(ForbiddenException);
+    expect(userUpsert).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing or short demo password instead of using a default', async () => {
+    await expect(controller.bootstrapStaff('bootstrap-secret', {})).rejects.toBeInstanceOf(BadRequestException);
+    await expect(controller.bootstrapStaff('bootstrap-secret', { password: 'password123' })).rejects.toBeInstanceOf(BadRequestException);
     expect(userUpsert).not.toHaveBeenCalled();
   });
 });

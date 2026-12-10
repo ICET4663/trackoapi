@@ -5,7 +5,7 @@
 //
 //   API_BASE_URL=https://trackoapi.vercel.app node scripts/check-owner-rules.js
 const API = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const results = [];
 function check(id, name, ok, detail = '') {
   results.push({ id, name, ok });

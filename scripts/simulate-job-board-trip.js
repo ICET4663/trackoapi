@@ -25,7 +25,7 @@ const { assertTestPayments } = require('./lib/test-payments-guard');
 const { fetchWithRetry } = require('./lib/retry-fetch');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const PAY_WAIT_MS = Math.max(1, Number(process.env.SIM_PAY_WAIT_MINUTES) || 15) * 60 * 1000;
 // Ikeja City Mall to Victoria Island; the driver waits about 1.5 km from the pickup.
 const PICKUP = { latitude: 6.6018, longitude: 3.3515 };

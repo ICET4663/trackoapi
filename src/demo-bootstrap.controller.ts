@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Headers, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Headers, Post } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { UserRole } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
@@ -42,7 +42,11 @@ export class DemoBootstrapController {
       throw new ForbiddenException('Demo bootstrap is not enabled.');
     }
 
-    const password = body.password && body.password.length >= 6 ? body.password : 'password123';
+    // These accounts live in the production database (one is ADMIN), so never fall back to a guessable default.
+    if (!body.password || body.password.length < 16) {
+      throw new BadRequestException('Send a demo password of at least 16 characters.');
+    }
+    const password = body.password;
     const accounts: StaffAccount[] = [
       {
         email: (body.customerEmail ?? 'customer@tracko.ng').trim().toLowerCase(),
@@ -102,7 +106,6 @@ export class DemoBootstrapController {
     return {
       ok: errors.length === 0,
       message: errors.length === 0 ? 'Demo accounts are ready.' : 'Demo bootstrap finished with errors.',
-      password,
       users,
       errors,
       links: {

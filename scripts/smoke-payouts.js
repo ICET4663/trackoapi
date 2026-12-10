@@ -71,7 +71,7 @@ function normalizeActor(response, role, email) {
 }
 
 function passwordForRole(role) {
-  return process.env[passwordEnvForRole(role)] || process.env.SMOKE_PASSWORD || 'password123';
+  return process.env[passwordEnvForRole(role)] || process.env.SMOKE_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 }
 
 function passwordEnvForRole(role) {

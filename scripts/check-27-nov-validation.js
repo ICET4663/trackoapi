@@ -7,7 +7,7 @@
 //   API_BASE_URL=https://trackoapi.vercel.app node scripts/check-27-nov-validation.js
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 
 const results = [];
 function check(name, ok, detail = '') {

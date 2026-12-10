@@ -11,7 +11,7 @@
 //   API_BASE_URL=https://trackoapi.vercel.app node scripts/check-vehicle-documents.js
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const OWNER_EMAIL = process.env.SIM_OWNER_EMAIL || 'truckowner@tracko.ng';
 const ADMIN_EMAIL = process.env.SIM_ADMIN_EMAIL || 'admin@tracko.ng';
 const PLATE = process.env.SIM_OWNER_PLATE || 'TRK-OWN-01';

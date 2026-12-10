@@ -14,7 +14,7 @@
 const { assertTestPayments } = require('./lib/test-payments-guard');
 
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SIM_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const PICKUP = { latitude: 6.6018, longitude: 3.3515 };
 const DESTINATION = { latitude: 6.4281, longitude: 3.4219 };
 const DRIVER_PHONE_POSITION = { latitude: 6.5905, longitude: 3.3440 };

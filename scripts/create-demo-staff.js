@@ -4,7 +4,9 @@ const bcrypt = require('bcryptjs');
 const prisma = new PrismaClient();
 
 async function upsertStaff({ email, phone, fullName, role }) {
-  const passwordHash = await bcrypt.hash(process.env.DEMO_STAFF_PASSWORD || 'password123', 12);
+  const password = process.env.DEMO_STAFF_PASSWORD;
+  if (!password || password.length < 16) throw new Error('Set DEMO_STAFF_PASSWORD (16+ characters).');
+  const passwordHash = await bcrypt.hash(password, 12);
 
   return prisma.user.upsert({
     where: { email },
@@ -54,7 +56,7 @@ async function main() {
   console.log('Demo staff ready:');
   console.log(`Admin: ${admin.email}`);
   console.log(`Dispatcher: ${dispatcher.email}`);
-  console.log(`Password: ${process.env.DEMO_STAFF_PASSWORD || 'password123'}`);
+  console.log('Password: the value of DEMO_STAFF_PASSWORD (not printed).');
 }
 
 main()

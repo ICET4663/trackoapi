@@ -1,5 +1,5 @@
 const API_BASE_URL = (process.env.API_BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const DEFAULT_PASSWORD = process.env.SMOKE_PASSWORD || 'password123';
+const DEFAULT_PASSWORD = process.env.SMOKE_PASSWORD || process.env.DEMO_STAFF_PASSWORD;
 const MARK_PAID = String(process.env.SMOKE_MARK_PAYOUT_PAID || '').toLowerCase() === 'true';
 
 async function request(path, options = {}) {

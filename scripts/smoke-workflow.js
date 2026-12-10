@@ -30,7 +30,7 @@ async function login(identifier, role) {
     method: 'POST',
     body: {
       identifier,
-      password: 'password123',
+      password: process.env.SMOKE_PASSWORD || process.env.DEMO_STAFF_PASSWORD,
       role,
     },
   });
