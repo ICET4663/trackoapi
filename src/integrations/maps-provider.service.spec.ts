@@ -62,11 +62,11 @@ describe('MapsProviderService route pricing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each([0.01, 800])('itemises the minimum fare without changing the quote for distance %s', async distance => {
+  it.each([0.2, 800])('itemises the minimum fare without changing the quote for distance %s', async distance => {
     const service = createService();
     const quote = await service.routeEstimate({ ...routeInput, destinationLatitude: routeInput.originLatitude + distance / 111, destinationLongitude: routeInput.originLongitude });
     const b = quote.pricingBreakdown;
-    const sum = ['baseFareKobo', 'linehaulKobo', 'escrowFeeKobo', 'fuelSurchargeKobo', 'tollAllowanceKobo', 'demandSurgeKobo', 'minimumFareAdjustmentKobo']
+    const sum = ['baseFareKobo', 'linehaulKobo', 'delayCostKobo', 'overnightAllowanceKobo', 'escrowFeeKobo', 'fuelSurchargeKobo', 'tollAllowanceKobo', 'demandSurgeKobo', 'minimumFareAdjustmentKobo']
       .reduce((total, key) => total + Number(b[key] ?? 0), 0);
     expect(sum).toBe(quote.quotedPriceKobo);
     expect(Number(b.minimumFareAdjustmentKobo)).toBeGreaterThanOrEqual(0);
@@ -101,34 +101,165 @@ describe('MapsProviderService route pricing', () => {
     expect(quote.pricingBreakdown.commissionKobo).toBe(Math.round(Number(quote.pricingBreakdown.carrierCostKobo) / 100 * 0.1) * 100);
   });
 
-  // The end-to-end trip of 6 Nov: Ikeja City Mall to Bodija Market, 120.4 km by Google,
-  // 5 t on a flatbed, default settings. Worked by hand:
-  //   litres: 120.4 x (30 + 8 x 5/30) / 100 + 120.4 x 0.7 x 30 / 100 = 63.009 L
-  //   fuel 63.009 x NGN 1,800 = 113,417; running 120.4 x 380 = 45,752; base 50,000
-  //   carrier 209,169; commission 10% = 20,917; customer pays 230,086
-  //   hired driver on someone else's truck: 15,000 + 120.4 x 100 = 27,040; owner gets 182,129
-  it('prices a trip from fuel at the pump price, running costs and base fare, plus commission', async () => {
+  function mockIkejaToBodija() {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 120_400, duration: '7860s' }] }),
     }) as unknown as typeof fetch;
+  }
+
+  // Ikeja City Mall to Bodija Market, 120.4 km by Google, a full flatbed (55 m3), default
+  // settings. No space given, so the customer has the whole truck. Worked by hand:
+  //   litres: 120.4 x 38 / 100 + 120.4 x 0.7 x 30 / 100 = 45.752 + 25.284 = 71.036 L
+  //   fuel 71.036 x NGN 1,800 = 127,865; running 120.4 x 380 = 45,752; base 50,000
+  //   carrier 223,617; commission 10% = 22,362; customer pays 245,979
+  //   hired driver on someone else's truck: 15,000 + 120.4 x 100 = 27,040
+  //   time: Google's car time is 131 min; a flatbed's pace (45 km/h) is 2.68 h = 161 min, so
+  //   no traffic delay, no overnight stop
+  it('prices a full truck from fuel at the pump price, running costs and base fare, plus commission', async () => {
+    mockIkejaToBodija();
 
     const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, weightTons: 5 });
     const b = quote.pricingBreakdown;
 
     expect(b.fuelType).toBe('DIESEL');
     expect(b.fuelPricePerLitreNgn).toBe(1_800);
-    expect(b.fuelLitres).toBe(63);
-    expect(b.fuelCostKobo).toBe(11_341_700);
+    expect(b.spaceSource).toBe('full_truck');
+    expect(b.chargedSpaceShare).toBe(1);
+    expect(b.fuelLitres).toBe(71);
+    expect(b.fuelCostKobo).toBe(12_786_500);
     expect(b.operatingCostKobo).toBe(4_575_200);
     expect(b.baseFareKobo).toBe(5_000_000);
-    expect(b.carrierCostKobo).toBe(20_916_900);
+    expect(b.carrierCostKobo).toBe(22_361_700);
     expect(b.commissionRate).toBe(0.1);
-    expect(b.commissionKobo).toBe(2_091_700);
+    expect(b.commissionKobo).toBe(2_236_200);
     expect(b.hiredDriverPayKobo).toBe(2_704_000);
-    expect(quote.quotedPriceKobo).toBe(23_008_600);
+    expect(quote.quotedPriceKobo).toBe(24_597_900);
     expect(Number(b.carrierCostKobo) + Number(b.commissionKobo)).toBe(quote.quotedPriceKobo);
-    expect(quote.pricingVersion).toBe('2026-11-fuel-indexed-1');
+    expect(quote.durationMinutes).toBe(161);
+    expect(b.delayHours).toBe(0);
+    expect(b.overnightStops).toBe(0);
+    expect(quote.pricingVersion).toBe('2026-12-size-and-time-1');
+  });
+
+  // Same trip, cargo filling three-quarters of the flatbed (41.25 of 55 m3):
+  //   litres: 120.4 x (30 + 8 x 0.75) / 100 + 25.284 = 43.344 + 25.284 = 68.628 L -> fuel 123,530
+  //   base 50,000 x 0.75 = 37,500; fuel + running (123,530 + 45,752) x 0.75 = 126,962
+  //   carrier 164,462 (above the fuel floor); commission 16,446; customer pays 180,908
+  it('charges the share of the truck space the cargo fills', async () => {
+    mockIkejaToBodija();
+
+    const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, weightTons: 5, volumeM3: 41.25 });
+    const b = quote.pricingBreakdown;
+
+    expect(b.pricingBasis).toBe('load_size');
+    expect(b.spaceSource).toBe('customer_estimate');
+    expect(b.spaceShare).toBe(0.75);
+    expect(b.chargedSpaceShare).toBe(0.75);
+    expect(b.fuelCostKobo).toBe(12_353_000);
+    expect(b.baseFareKobo).toBe(3_750_000);
+    expect(b.linehaulKobo).toBe(12_696_200);
+    expect(b.carrierCostKobo).toBe(16_446_200);
+    expect(b.minimumFareAdjustmentKobo).toBe(0);
+    expect(quote.quotedPriceKobo).toBe(18_090_800);
+  });
+
+  // A quarter of the flatbed (13.75 m3) pays the default smallest share, 70%:
+  //   litres: 120.4 x 32 / 100 + 25.284 = 63.812 L -> fuel 114,862
+  //   base 50,000 x 0.7 = 35,000; (114,862 + 45,752) x 0.7 = 112,430; carrier 147,430
+  //   commission 14,743; customer pays 162,173 (66% of the full truck's 245,979)
+  it('charges a part load at least the smallest share of the truck', async () => {
+    mockIkejaToBodija();
+
+    const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, weightTons: 1, volumeM3: 13.75 });
+    const b = quote.pricingBreakdown;
+
+    expect(b.spaceShare).toBe(0.25);
+    expect(b.chargedSpaceShare).toBe(0.7);
+    expect(b.fuelCostKobo).toBe(11_486_200);
+    expect(b.carrierCostKobo).toBe(14_743_000);
+    expect(b.minimumFareAdjustmentKobo).toBe(0);
+    expect(quote.quotedPriceKobo).toBe(16_217_300);
+  });
+
+  it('never pays the carrier less than the fuel the trip burns for a small load', async () => {
+    mockIkejaToBodija();
+
+    const quote = await createService({ googleKey: 'test-key', settings: [{ key: 'pricingMinimumSpaceSharePercent', value: '10' }] })
+      .routeEstimate({ ...routeInput, weightTons: 1, volumeM3: 5.5 });
+    const b = quote.pricingBreakdown;
+
+    expect(b.chargedSpaceShare).toBe(0.1);
+    expect(b.carrierCostKobo).toBe(b.fuelCostKobo);
+    expect(Number(b.minimumFareAdjustmentKobo)).toBeGreaterThan(0);
+  });
+
+  // 30 km across Lagos that Google says takes 2 hours in traffic. A flatbed's own pace would
+  // take 30 / 45 = 40 min, so 1 h 20 min is delay: 1.333 h x NGN 5,000 = NGN 6,667.
+  it('charges the hours lost in traffic beyond the truck\'s normal pace', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 30_000, duration: '7200s' }] }) }) as unknown as typeof fetch;
+    const busy = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 6.6, destinationLongitude: 3.35 });
+
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 30_000, duration: '1800s' }] }) }) as unknown as typeof fetch;
+    const clear = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 6.6, destinationLongitude: 3.35 });
+
+    expect(busy.durationMinutes).toBe(120);
+    expect(busy.pricingBreakdown.delayHours).toBe(1.33);
+    expect(busy.pricingBreakdown.delayCostKobo).toBe(666_700);
+    expect(clear.pricingBreakdown.delayHours).toBe(0);
+    expect(clear.durationMinutes).toBe(40);
+    expect(busy.quotedPriceKobo).toBeGreaterThan(clear.quotedPriceKobo);
+  });
+
+  // Lagos to Kano, 1,000 km: 22.2 hours at a flatbed's pace is three driving days, so two
+  // nights on the road at NGN 15,000 each, paid in full and passed to a hired driver.
+  it('adds an overnight allowance for each night a long trip needs, and gives it to the driver', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 1_000_000, duration: '50400s' }] }) }) as unknown as typeof fetch;
+    const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 12.0022, destinationLongitude: 8.5919 });
+    const b = quote.pricingBreakdown;
+
+    expect(quote.durationMinutes).toBe(1333);
+    expect(b.overnightStops).toBe(2);
+    expect(b.overnightAllowanceKobo).toBe(3_000_000);
+    expect(b.hiredDriverPayKobo).toBe((15_000 + 1_000 * 100 + 30_000) * 100);
+  });
+
+  it('refuses to price a trip whose pickup and destination are the same place', async () => {
+    const service = createService();
+    const same = { ...routeInput, destinationLatitude: routeInput.originLatitude, destinationLongitude: routeInput.originLongitude };
+    // About 30 m apart: the same compound, a slip of the pin.
+    const slip = { ...routeInput, destinationLatitude: routeInput.originLatitude + 0.00027, destinationLongitude: routeInput.originLongitude };
+
+    await expect(service.routeEstimate(same)).rejects.toThrow('same place');
+    await expect(service.routeEstimate(slip)).rejects.toThrow('same place');
+  });
+
+  it('prices any real difference on its own short distance, at the minimum fare', async () => {
+    // About 80 m apart: a different gate or the next street.
+    const quote = await createService().routeEstimate({ ...routeInput, destinationLatitude: routeInput.originLatitude + 0.00072, destinationLongitude: routeInput.originLongitude });
+
+    expect(quote.distanceKm).toBe(0.1);
+    expect(quote.pricingBreakdown.carrierCostKobo).toBe(10_000_000);
+    expect(quote.quotedPriceKobo).toBe(11_000_000);
+  });
+
+  it('refuses a missing location instead of pricing a made-up route', async () => {
+    const service = createService();
+
+    await expect(service.routeEstimate({ ...routeInput, originLatitude: undefined })).rejects.toThrow('Choose the pickup');
+    await expect(service.routeEstimate({ ...routeInput, destinationLongitude: Number.NaN })).rejects.toThrow('Choose the destination');
+    const quote = await service.routeEstimate(routeInput);
+    expect(() => service.verifyQuoteToken(quote.quoteToken, { ...routeInput, destinationLatitude: undefined })).toThrow('Choose the destination');
+  });
+
+  it('refuses places outside Nigeria', async () => {
+    // Accra, Ghana.
+    await expect(createService().routeEstimate({ ...routeInput, destinationLatitude: 5.6037, destinationLongitude: -0.187 })).rejects.toThrow('outside Nigeria');
+  });
+
+  it('refuses a negative size or weight', async () => {
+    await expect(createService().routeEstimate({ ...routeInput, volumeM3: -2 })).rejects.toThrow('cannot be negative');
+    await expect(createService().routeEstimate({ ...routeInput, weightTons: -1 })).rejects.toThrow('cannot be negative');
   });
 
   it("scales a hired driver's pay by vehicle and never lets it eat the owner's fuel money", async () => {
@@ -139,11 +270,13 @@ describe('MapsProviderService route pricing', () => {
     const km = flatbed.distanceKm;
 
     // km on the quote is rounded to 0.1 km; the pay uses the exact distance, so allow NGN 1.
-    expect(Math.abs(Number(flatbed.pricingBreakdown.hiredDriverPayKobo) - Math.round(15_000 + km * 100) * 100)).toBeLessThanOrEqual(100);
+    expect(Math.abs(Number(flatbed.pricingBreakdown.hiredDriverPayKobo) - (Math.round(15_000 + km * 100) + 15_000) * 100)).toBeLessThanOrEqual(100);
     expect(Number(pickup.pricingBreakdown.hiredDriverPayKobo)).toBeLessThan(Number(flatbed.pricingBreakdown.hiredDriverPayKobo));
     expect(Number(trailer.pricingBreakdown.hiredDriverPayKobo)).toBeGreaterThan(Number(flatbed.pricingBreakdown.hiredDriverPayKobo));
 
     const greedy = await createService({ settings: [{ key: 'pricingDriverTripAllowanceNgn', value: '500000' }] }).routeEstimate(routeInput);
+    // Lagos to Abuja (coordinate estimate, about 676 km) is one overnight stop: the driver gets it.
+    expect(flatbed.pricingBreakdown.overnightStops).toBe(1);
     const b = greedy.pricingBreakdown;
     expect(Number(b.hiredDriverPayKobo)).toBe(Number(b.carrierCostKobo) - Number(b.fuelCostKobo));
   });
@@ -192,7 +325,8 @@ describe('MapsProviderService route pricing', () => {
     expect(quote.provider).toBe('google');
     expect(quote.pricingMode).toBe('live_road_route');
     expect(quote.distanceKm).toBe(123.4);
-    expect(quote.durationMinutes).toBe(120);
+    // Google's 120 min is a car's time; a flatbed at 45 km/h needs 123.4 / 45 h = 165 min.
+    expect(quote.durationMinutes).toBe(165);
     expect(quote.pricingBreakdown.routeSource).toBe('google_routes');
   });
 
@@ -353,7 +487,8 @@ describe('MapsProviderService route pricing', () => {
     const quote = await createService({ osm: true }).routeEstimate({ ...routeInput, destinationLatitude: 7.3878, destinationLongitude: 3.8792 }, 'user-1');
 
     expect(String(fetchMock.mock.calls[0][0])).toContain('router.project-osrm.org/route/v1/driving/3.3792,6.5244;3.8792,7.3878');
-    expect(quote).toMatchObject({ provider: 'openstreetmap', pricingMode: 'live_road_route', distanceKm: 116.9, durationMinutes: 109 });
+    // OSRM's 109 min (car time + 30%) is still faster than a flatbed's pace: 116.9 / 45 h = 156 min.
+    expect(quote).toMatchObject({ provider: 'openstreetmap', pricingMode: 'live_road_route', distanceKm: 116.9, durationMinutes: 156 });
     expect(quote.pricingBreakdown).toMatchObject({ roadFactor: 1, routeSource: 'osrm_road_route' });
   });
 
@@ -432,35 +567,47 @@ describe('MapsProviderService route pricing', () => {
     );
   });
 
-  it('burns more fuel, and costs more, the heavier the load', async () => {
+  it('prices on the size of the load; a known weight only adds fuel when it is the heavier measure', async () => {
     const service = createService();
-    const light = await service.routeEstimate({ ...routeInput, weightTons: 3 });
-    const full = await service.routeEstimate({ ...routeInput, weightTons: 30 });
+    const light = await service.routeEstimate({ ...routeInput, weightTons: 3, volumeM3: 44 });
+    const unweighed = await service.routeEstimate({ ...routeInput, weightTons: undefined, volumeM3: 44 });
+    const dense = await service.routeEstimate({ ...routeInput, weightTons: 30, volumeM3: 44 });
+    const fuller = await service.routeEstimate({ ...routeInput, weightTons: 3, volumeM3: 55 });
 
-    expect(light.pricingBreakdown.loadUtilization).toBe(0.1);
-    expect(full.pricingBreakdown.loadUtilization).toBe(1);
-    expect(Number(full.pricingBreakdown.fuelLitres)).toBeGreaterThan(Number(light.pricingBreakdown.fuelLitres));
-    expect(full.pricingBreakdown.operatingCostKobo).toBe(light.pricingBreakdown.operatingCostKobo);
-    expect(full.quotedPriceKobo).toBeGreaterThan(light.quotedPriceKobo);
+    expect(unweighed.quotedPriceKobo).toBe(light.quotedPriceKobo);
+    expect(dense.pricingBreakdown.chargedSpaceShare).toBe(light.pricingBreakdown.chargedSpaceShare);
+    expect(Number(dense.pricingBreakdown.fuelLitres)).toBeGreaterThan(Number(light.pricingBreakdown.fuelLitres));
+    expect(light.pricingBreakdown.spaceShare).toBe(0.8);
+    expect(fuller.pricingBreakdown.spaceShare).toBe(1);
+    expect(Number(fuller.pricingBreakdown.fuelLitres)).toBeGreaterThan(Number(light.pricingBreakdown.fuelLitres));
+    expect(fuller.quotedPriceKobo).toBeGreaterThan(light.quotedPriceKobo);
   });
 
-  it('prices bulky cargo using space utilization when it is higher than weight utilization', async () => {
+  it('prices a load with no space given as a full truck', async () => {
     const service = createService();
-    const compact = await service.routeEstimate({ ...routeInput, weightTons: 3, volumeM3: 5 });
-    const bulky = await service.routeEstimate({ ...routeInput, weightTons: 3, volumeM3: 44 });
+    const unknown = await service.routeEstimate({ ...routeInput, weightTons: 3 });
+    const full = await service.routeEstimate({ ...routeInput, weightTons: 3, volumeM3: 55 });
 
-    expect(bulky.pricingBreakdown.limitingFactor).toBe('space');
-    expect(bulky.pricingBreakdown.volumeUtilization).toBe(0.8);
-    expect(bulky.pricingBreakdown.loadUtilization).toBe(0.8);
-    expect(bulky.quotedPriceKobo).toBeGreaterThan(compact.quotedPriceKobo);
+    expect(unknown.pricingBreakdown.spaceSource).toBe('full_truck');
+    expect(unknown.quotedPriceKobo).toBe(full.quotedPriceKobo);
   });
 
   it('allows a space-only quote without inventing cargo weight', async () => {
     const quote = await createService().routeEstimate({ ...routeInput, weightTons: undefined, volumeM3: 22 });
 
     expect(quote.pricingBreakdown.weightTons).toBe(0);
-    expect(quote.pricingBreakdown.volumeUtilization).toBe(0.4);
-    expect(quote.pricingBreakdown.limitingFactor).toBe('space');
+    expect(quote.pricingBreakdown.spaceShare).toBe(0.4);
+    expect(quote.pricingBreakdown.chargedSpaceShare).toBe(0.7);
+  });
+
+  it('charges at least the smallest-share setting, so 100% prices every load as a full truck', async () => {
+    const wholeTruck = createService({ settings: [{ key: 'pricingMinimumSpaceSharePercent', value: '100' }] });
+    const small = await wholeTruck.routeEstimate({ ...routeInput, volumeM3: 22 });
+    const full = await wholeTruck.routeEstimate({ ...routeInput, volumeM3: 55 });
+
+    expect(small.pricingBreakdown.chargedSpaceShare).toBe(1);
+    expect(Number(small.pricingBreakdown.baseFareKobo)).toBe(Number(full.pricingBreakdown.baseFareKobo));
+    expect(small.quotedPriceKobo).toBeLessThanOrEqual(full.quotedPriceKobo);
   });
 
   it('rejects cargo volume that exceeds the selected truck space', async () => {

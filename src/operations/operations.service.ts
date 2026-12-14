@@ -31,6 +31,7 @@ type AssignmentQueueShipmentRow = {
   pickupLabel: string;
   destinationLabel: string;
   cargoDescription: string;
+  quantity: string | null;
   cargoWeightKg: number | null;
   cargoVolumeM3: number | null;
   pickupLatitude: number | null;
@@ -166,7 +167,7 @@ export class OperationsService {
       const [shipments, drivers, driverAvailability] = await Promise.all([
         this.prisma.$queryRawUnsafe<AssignmentQueueShipmentRow[]>(
           `select
-            s."id", s."reference", s."pickupLabel", s."destinationLabel", s."cargoDescription",
+            s."id", s."reference", s."pickupLabel", s."destinationLabel", s."cargoDescription", s."quantity",
             s."cargoWeightKg", s."cargoVolumeM3", s."pickupLatitude", s."pickupLongitude",
             s."status"::text as "status", s."quotedPriceKobo", s."createdAt",
             e."id" as "escrowId", e."status"::text as "escrowStatus", e."amount" as "escrowAmount",
@@ -244,6 +245,7 @@ export class OperationsService {
           origin: shipment.pickupLabel,
           destination: shipment.destinationLabel,
           cargo: shipment.cargoDescription,
+          quantity: shipment.quantity,
           cargoWeightKg: shipment.cargoWeightKg,
           cargoVolumeM3: shipment.cargoVolumeM3,
           status: shipment.status,

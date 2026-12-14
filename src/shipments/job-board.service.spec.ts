@@ -29,7 +29,8 @@ function shipmentRow(overrides: Record<string, unknown> = {}) {
     destinationLongitude: 7.48,
     cargoDescription: 'Cement',
     cargoWeightKg: 1000,
-    cargoVolumeM3: null,
+    cargoVolumeM3: 2.1,
+    quantity: '60 bags of cement',
     quotedPriceKobo: 25_000_000,
     distanceKm: 760,
     durationMinutes: 600,
@@ -116,7 +117,7 @@ describe('JobBoardService', () => {
 
       expect(result.state).toBe('OPEN');
       expect(result.loads.map((load) => load.shipmentId)).toEqual(['TRK-NEAR', 'TRK-FAR']);
-      expect(result.loads[0]).toMatchObject({ requested: true, quotedPriceKobo: 25_000_000 });
+      expect(result.loads[0]).toMatchObject({ requested: true, quotedPriceKobo: 25_000_000, quantity: '60 bags of cement', cargoVolumeM3: 2.1 });
       expect(result.loads[0].pickupKm).toBeLessThan(5);
       expect(result.loads[1].requested).toBe(false);
       expect(findMany).toHaveBeenCalledWith(expect.objectContaining({

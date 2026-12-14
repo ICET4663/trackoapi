@@ -7,7 +7,11 @@
 // Starting values (6 Nov 2026): petrol NGN 1,355 at NNPC stations (8 Oct cut); diesel NGN 1,800
 // (national pump average NGN 1,790 on 19 Oct; Lagos depot NGN 1,809 late October).
 
-export const PRICING_VERSION = '2026-11-fuel-indexed-1';
+// Since December 2026 the load's size (item count and packaging, or the customer's space
+// estimate) replaces its weight: it must fit the truck and sets the fuel use and part-load
+// share. Weight is optional and only checked against what the truck may carry. Trip time
+// (traffic delay, overnight stops) is priced too.
+export const PRICING_VERSION = '2026-12-size-and-time-1';
 
 export const PRICING_SETTING_DEFAULTS = {
   // Trako's commission, added on top of what the trip costs the carrier. The key is the
@@ -23,6 +27,18 @@ export const PRICING_SETTING_DEFAULTS = {
   pricingDriverPayPerKmNgn: 100,
   // Share of the trip back that a truck usually drives empty after a one-way load.
   pricingEmptyReturnPercent: 70,
+  // The smallest share of a truck a part load is charged for. The truck still makes the whole
+  // trip for one customer, so in Nigerian practice a half-empty truck costs nearly a full one;
+  // the customer saves most by choosing a smaller truck that fits. 100 charges every load as a
+  // full truck.
+  pricingMinimumSpaceSharePercent: 70,
+  // Hours a truck loses beyond its normal pace (Lagos, Onitsha, Kano traffic, as the live route
+  // reports it), charged per hour for a heavy truck: driver, motor boy and the truck's time.
+  // Scaled down for pickups, vans and light trucks like hired-driver pay.
+  pricingDelayPerHourNgn: 5_000,
+  // Each night a trip needs (trucks drive about 10 hours a day and avoid night driving): the
+  // driver's and motor boy's feeding, lodging or park fee. Paid in full to the driver.
+  pricingOvernightAllowanceNgn: 15_000,
   pricingTollAllowanceNgn: 0,
   pricingDemandSurgePercent: 0,
   pricingQuoteValidityMinutes: 30,
@@ -71,6 +87,9 @@ export const PRICING_SETTING_DEFINITIONS: SettingDefinition[] = [
   { key: 'pricingDriverTripAllowanceNgn', title: 'Hired driver trip allowance', description: "Fixed part of a hired driver's pay per trip when the truck belongs to someone else (scaled down for pickups, vans and light trucks). The truck owner gets the rest of the trip money.", label: 'Trip allowance (NGN)', helper: 'Allowed range: NGN 0-500,000.', min: 0, max: 500_000 },
   { key: 'pricingDriverPayPerKmNgn', title: 'Hired driver pay per km', description: "Distance part of a hired driver's pay per trip when the truck belongs to someone else.", label: 'Pay per km (NGN)', helper: 'Allowed range: NGN 0-5,000 per km.', min: 0, max: 5_000 },
   { key: 'pricingEmptyReturnPercent', title: 'Empty return trip', description: 'How much of the drive back a truck usually makes empty; its fuel is part of the trip cost.', label: 'Empty return (%)', helper: 'Allowed range: 0-100%. 0 means trucks always find a load back.', min: 0, max: 100 },
+  { key: 'pricingMinimumSpaceSharePercent', title: 'Part load: smallest share charged', description: "A load that fills only part of the truck pays at least this share of the truck's trip (never less than the fuel, tolls and overnight allowance), because the truck makes the whole journey for it.", label: 'Smallest share (%)', helper: 'Allowed range: 10-100%. 100 charges every load as a full truck.', min: 10, max: 100 },
+  { key: 'pricingDelayPerHourNgn', title: 'Traffic delay per hour', description: "Charged for each hour the live route takes beyond a truck's normal pace (heavy traffic, bad roads). Heavy-truck rate; pickups, vans and light trucks pay less.", label: 'Delay (NGN per hour)', helper: 'Allowed range: NGN 0-100,000 per hour.', min: 0, max: 100_000 },
+  { key: 'pricingOvernightAllowanceNgn', title: 'Overnight allowance', description: "For each night a long trip needs (about 10 hours' driving a day): feeding and lodging for the driver and motor boy. Goes to the driver. Heavy-truck rate; smaller vehicles get less.", label: 'Per night (NGN)', helper: 'Allowed range: NGN 0-200,000 per night.', min: 0, max: 200_000 },
   { key: 'pricingTollAllowanceNgn', title: 'Toll allowance', description: 'Flat toll and route allowance included in every new quote.', label: 'Allowance (NGN)', helper: 'Allowed range: NGN 0-500,000 per shipment.', min: 0, max: 500_000 },
   { key: 'pricingDemandSurgePercent', title: 'Demand adjustment', description: 'Temporary network demand adjustment applied to new quotes.', label: 'Demand adjustment (%)', helper: 'Allowed range: 0-50%. Keep at 0 during normal demand.', min: 0, max: 50 },
   { key: 'pricingQuoteValidityMinutes', title: 'Quote validity', description: 'How long a customer quote remains valid before it must be recalculated.', label: 'Validity (minutes)', helper: 'Allowed range: 5-240 minutes.', min: 5, max: 240 },

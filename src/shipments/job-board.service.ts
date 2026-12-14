@@ -228,6 +228,9 @@ export class JobBoardService {
           destinationCoordinates: this.coordinates(shipment.destinationLatitude, shipment.destinationLongitude),
           cargo: shipment.cargoDescription,
           cargoWeightKg: shipment.cargoWeightKg ?? null,
+          // Loads are booked by item count (Dec 2026): drivers see what they will carry and its size.
+          quantity: shipment.quantity ?? null,
+          cargoVolumeM3: shipment.cargoVolumeM3 ?? null,
           quotedPriceKobo: shipment.quotedPriceKobo ?? null,
           routeKm: shipment.distanceKm ?? null,
           durationMinutes: shipment.durationMinutes ?? null,
