@@ -84,6 +84,7 @@ describe('support input rules', () => {
 describe('SettingsService support and safety inputs', () => {
   let executeRawUnsafe: jest.Mock;
   let findShipment: jest.Mock;
+  let createNotification: jest.Mock;
   let service: SettingsService;
 
   beforeEach(() => {
@@ -96,7 +97,8 @@ describe('SettingsService support and safety inputs', () => {
       shipment: { findFirst: findShipment },
       driverAssignment: { findFirst: jest.fn().mockResolvedValue(null) },
     } as unknown as PrismaService;
-    const notifications = { create: jest.fn().mockResolvedValue({ id: 'n1' }) } as unknown as NotificationsService;
+    createNotification = jest.fn().mockResolvedValue({ id: 'n1' });
+    const notifications = { create: createNotification } as unknown as NotificationsService;
     service = new SettingsService(prisma, notifications, { get: jest.fn() } as unknown as ConfigService, {} as AuthService);
   });
 
@@ -114,6 +116,20 @@ describe('SettingsService support and safety inputs', () => {
     const args = executeRawUnsafe.mock.calls[0];
     expect(args[2]).toBe('s1');
     expect(args[5]).toBe('PHONE');
+  });
+
+  it("tells admin and dispatch which trip a driver's problem report is about", async () => {
+    findShipment.mockResolvedValue({ id: 's1', customerId: 'c1', reference: 'TRK-1' });
+    await service.createSupportContact('c1', { topic: 'Trip problem: Truck breakdown', message: 'Gearbox failed near Ore.', shipmentId: 'TRK-1', channel: 'chat' }, 'CUSTOMER');
+
+    expect(createNotification).toHaveBeenCalledWith(expect.objectContaining({ role: 'ADMIN', body: expect.stringContaining('Trip problem: Truck breakdown on TRK-1'), actionUrl: '/admin/support' }));
+    expect(createNotification).toHaveBeenCalledWith(expect.objectContaining({ role: 'DISPATCHER', body: 'Trip problem: Truck breakdown on TRK-1. Gearbox failed near Ore.', actionUrl: '/dispatcher/shipment/s1' }));
+  });
+
+  it('does not alert dispatch about a request with no shipment', async () => {
+    await service.createSupportContact('c1', { message: 'Help with my account' }, 'CUSTOMER');
+    expect(createNotification).toHaveBeenCalledTimes(1);
+    expect(createNotification).toHaveBeenCalledWith(expect.objectContaining({ role: 'ADMIN' }));
   });
 
   it('keeps database error text out of the support error', async () => {

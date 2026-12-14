@@ -99,6 +99,7 @@ type SupportTicketRow = {
   resolvedAt: Date | null;
   userName: string | null;
   userEmail: string | null;
+  shipmentReference?: string | null;
 };
 
 type SafetyAlertInput = {
@@ -647,15 +648,32 @@ export class SettingsService {
       throw new InternalServerErrorException('Could not submit your support request. Please try again.');
     }
 
+    // A request about a shipment names it, and dispatch hears too, with a link to the shipment:
+    // drivers report trip problems this way (the route price is fixed, so admin handles them).
+    const reference = shipmentId
+      ? (await this.prisma.shipment.findFirst({ where: { id: shipmentId }, select: { reference: true } }).catch(() => null))?.reference ?? null
+      : null;
+    const about = reference ? ` on ${reference}` : '';
     await this.notifications.create({
       role: 'ADMIN',
       title: 'New support request',
-      body: `${topic} request opened through ${channel.toLowerCase()} support.`,
+      body: `${topic}${about}: request opened through ${channel.toLowerCase()} support.`,
       tone: 'WARNING',
       entity: 'SupportTicket',
       entityId: id,
       actionUrl: '/admin/support',
     });
+    if (shipmentId) {
+      await this.notifications.create({
+        role: 'DISPATCHER',
+        title: 'Support request on a shipment',
+        body: `${topic}${about}. ${message}`.slice(0, 500),
+        tone: 'WARNING',
+        entity: 'SupportTicket',
+        entityId: id,
+        actionUrl: `/dispatcher/shipment/${shipmentId}`,
+      }).catch(() => null);
+    }
 
     await this.prisma.auditLog.create({
       data: {
@@ -801,10 +819,12 @@ export class SettingsService {
       const rows = await this.prisma.$queryRawUnsafe<SupportTicketRow[]>(
         `select st."id", st."shipmentId", st."userId", st."topic", st."channel", st."message",
            st."status"::text as "status", st."createdAt", st."updatedAt", st."resolvedAt",
-           coalesce(p."fullName", u."email") as "userName", u."email" as "userEmail"
+           coalesce(p."fullName", u."email") as "userName", u."email" as "userEmail",
+           s."reference" as "shipmentReference"
          from "SupportTicket" st
          left join "User" u on u."id" = st."userId"
          left join "Profile" p on p."userId" = u."id"
+         left join "Shipment" s on s."id" = st."shipmentId"
          order by st."createdAt" desc
          limit 100`,
       );
@@ -812,6 +832,7 @@ export class SettingsService {
       return rows.map((row) => ({
         id: row.id,
         shipmentId: row.shipmentId,
+        shipmentReference: row.shipmentReference ?? null,
         userId: row.userId,
         userName: row.userName ?? 'Trako user',
         userEmail: row.userEmail ?? undefined,
