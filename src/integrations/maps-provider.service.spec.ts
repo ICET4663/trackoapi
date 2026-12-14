@@ -114,8 +114,8 @@ describe('MapsProviderService route pricing', () => {
   //   fuel 71.036 x NGN 1,800 = 127,865; running 120.4 x 380 = 45,752; base 50,000
   //   carrier 223,617; commission 10% = 22,362; customer pays 245,979
   //   hired driver on someone else's truck: 15,000 + 120.4 x 100 = 27,040
-  //   time: Google's car time is 131 min; a flatbed's pace (45 km/h) is 2.68 h = 161 min, so
-  //   no traffic delay, no overnight stop
+  //   time (estimate only): Google's car time is 131 min; a flatbed's pace (45 km/h) is
+  //   2.68 h = 161 min; no overnight stop
   it('prices a full truck from fuel at the pump price, running costs and base fare, plus commission', async () => {
     mockIkejaToBodija();
 
@@ -137,9 +137,8 @@ describe('MapsProviderService route pricing', () => {
     expect(quote.quotedPriceKobo).toBe(24_597_900);
     expect(Number(b.carrierCostKobo) + Number(b.commissionKobo)).toBe(quote.quotedPriceKobo);
     expect(quote.durationMinutes).toBe(161);
-    expect(b.delayHours).toBe(0);
     expect(b.overnightStops).toBe(0);
-    expect(quote.pricingVersion).toBe('2026-12-size-and-time-1');
+    expect(quote.pricingVersion).toBe('2026-12-size-fixed-route-1');
   });
 
   // Same trip, cargo filling three-quarters of the flatbed (41.25 of 55 m3):
@@ -164,22 +163,22 @@ describe('MapsProviderService route pricing', () => {
     expect(quote.quotedPriceKobo).toBe(18_090_800);
   });
 
-  // A quarter of the flatbed (13.75 m3) pays the default smallest share, 70%:
+  // A quarter of the flatbed (13.75 m3) pays the default smallest share, 50% (owner, 14 Dec):
   //   litres: 120.4 x 32 / 100 + 25.284 = 63.812 L -> fuel 114,862
-  //   base 50,000 x 0.7 = 35,000; (114,862 + 45,752) x 0.7 = 112,430; carrier 147,430
-  //   commission 14,743; customer pays 162,173 (66% of the full truck's 245,979)
-  it('charges a part load at least the smallest share of the truck', async () => {
+  //   half share: 25,000 + (114,862 + 45,752) x 0.5 = 105,307, below the trip's fuel, so the
+  //   carrier gets the fuel: 114,862; commission 11,486; customer pays 126,348 (51% of 245,979)
+  it('charges a part load at least the smallest share of the truck, and never below its fuel', async () => {
     mockIkejaToBodija();
 
     const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, weightTons: 1, volumeM3: 13.75 });
     const b = quote.pricingBreakdown;
 
     expect(b.spaceShare).toBe(0.25);
-    expect(b.chargedSpaceShare).toBe(0.7);
+    expect(b.chargedSpaceShare).toBe(0.5);
     expect(b.fuelCostKobo).toBe(11_486_200);
-    expect(b.carrierCostKobo).toBe(14_743_000);
-    expect(b.minimumFareAdjustmentKobo).toBe(0);
-    expect(quote.quotedPriceKobo).toBe(16_217_300);
+    expect(b.carrierCostKobo).toBe(11_486_200);
+    expect(b.minimumFareAdjustmentKobo).toBe(11_486_200 - 10_530_700);
+    expect(quote.quotedPriceKobo).toBe(12_634_800);
   });
 
   it('never pays the carrier less than the fuel the trip burns for a small load', async () => {
@@ -194,9 +193,9 @@ describe('MapsProviderService route pricing', () => {
     expect(Number(b.minimumFareAdjustmentKobo)).toBeGreaterThan(0);
   });
 
-  // 30 km across Lagos that Google says takes 2 hours in traffic. A flatbed's own pace would
-  // take 30 / 45 = 40 min, so 1 h 20 min is delay: 1.333 h x NGN 5,000 = NGN 6,667.
-  it('charges the hours lost in traffic beyond the truck\'s normal pace', async () => {
+  // Owner decision, 14 Dec 2026: the price is fixed by the route. 30 km across Lagos costs the
+  // same whether Google says 2 hours in traffic or 30 minutes; only the time estimate changes.
+  it('fixes the price by the route: traffic changes the time estimate, not the price', async () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 30_000, duration: '7200s' }] }) }) as unknown as typeof fetch;
     const busy = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 6.6, destinationLongitude: 3.35 });
 
@@ -204,24 +203,23 @@ describe('MapsProviderService route pricing', () => {
     const clear = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 6.6, destinationLongitude: 3.35 });
 
     expect(busy.durationMinutes).toBe(120);
-    expect(busy.pricingBreakdown.delayHours).toBe(1.33);
-    expect(busy.pricingBreakdown.delayCostKobo).toBe(666_700);
-    expect(clear.pricingBreakdown.delayHours).toBe(0);
     expect(clear.durationMinutes).toBe(40);
-    expect(busy.quotedPriceKobo).toBeGreaterThan(clear.quotedPriceKobo);
+    expect(busy.quotedPriceKobo).toBe(clear.quotedPriceKobo);
   });
 
-  // Lagos to Kano, 1,000 km: 22.2 hours at a flatbed's pace is three driving days, so two
-  // nights on the road at NGN 15,000 each, paid in full and passed to a hired driver.
-  it('adds an overnight allowance for each night a long trip needs, and gives it to the driver', async () => {
+  // Lagos to Kano, 1,000 km: 22.2 hours at a flatbed's pace is three driving days. The days are
+  // shown; the price is the same as if it were driven in one (no overnight charge).
+  it('shows the nights a long trip needs without charging for them', async () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 1_000_000, duration: '50400s' }] }) }) as unknown as typeof fetch;
-    const quote = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 12.0022, destinationLongitude: 8.5919 });
-    const b = quote.pricingBreakdown;
+    const long = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 12.0022, destinationLongitude: 8.5919 });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: jest.fn().mockResolvedValue({ routes: [{ distanceMeters: 1_000_000, duration: '3600s' }] }) }) as unknown as typeof fetch;
+    const sameRoute = await createService({ googleKey: 'test-key' }).routeEstimate({ ...routeInput, destinationLatitude: 12.0022, destinationLongitude: 8.5919 });
+    const b = long.pricingBreakdown;
 
-    expect(quote.durationMinutes).toBe(1333);
+    expect(long.durationMinutes).toBe(1333);
     expect(b.overnightStops).toBe(2);
-    expect(b.overnightAllowanceKobo).toBe(3_000_000);
-    expect(b.hiredDriverPayKobo).toBe((15_000 + 1_000 * 100 + 30_000) * 100);
+    expect(long.quotedPriceKobo).toBe(sameRoute.quotedPriceKobo);
+    expect(b.hiredDriverPayKobo).toBe((15_000 + 1_000 * 100) * 100);
   });
 
   it('refuses to price a trip whose pickup and destination are the same place', async () => {
@@ -270,13 +268,12 @@ describe('MapsProviderService route pricing', () => {
     const km = flatbed.distanceKm;
 
     // km on the quote is rounded to 0.1 km; the pay uses the exact distance, so allow NGN 1.
-    expect(Math.abs(Number(flatbed.pricingBreakdown.hiredDriverPayKobo) - (Math.round(15_000 + km * 100) + 15_000) * 100)).toBeLessThanOrEqual(100);
+    expect(Math.abs(Number(flatbed.pricingBreakdown.hiredDriverPayKobo) - Math.round(15_000 + km * 100) * 100)).toBeLessThanOrEqual(100);
     expect(Number(pickup.pricingBreakdown.hiredDriverPayKobo)).toBeLessThan(Number(flatbed.pricingBreakdown.hiredDriverPayKobo));
     expect(Number(trailer.pricingBreakdown.hiredDriverPayKobo)).toBeGreaterThan(Number(flatbed.pricingBreakdown.hiredDriverPayKobo));
 
     const greedy = await createService({ settings: [{ key: 'pricingDriverTripAllowanceNgn', value: '500000' }] }).routeEstimate(routeInput);
-    // Lagos to Abuja (coordinate estimate, about 676 km) is one overnight stop: the driver gets it.
-    expect(flatbed.pricingBreakdown.overnightStops).toBe(1);
+
     const b = greedy.pricingBreakdown;
     expect(Number(b.hiredDriverPayKobo)).toBe(Number(b.carrierCostKobo) - Number(b.fuelCostKobo));
   });
@@ -597,7 +594,7 @@ describe('MapsProviderService route pricing', () => {
 
     expect(quote.pricingBreakdown.weightTons).toBe(0);
     expect(quote.pricingBreakdown.spaceShare).toBe(0.4);
-    expect(quote.pricingBreakdown.chargedSpaceShare).toBe(0.7);
+    expect(quote.pricingBreakdown.chargedSpaceShare).toBe(0.5);
   });
 
   it('charges at least the smallest-share setting, so 100% prices every load as a full truck', async () => {

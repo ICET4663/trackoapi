@@ -35,7 +35,7 @@ describe('pricing examples (default settings)', () => {
     const b = q.pricingBreakdown;
     const n = (kobo: unknown) => `NGN ${Math.round(Number(kobo) / 100).toLocaleString('en-US')}`;
     const share = `${Math.round(Number(b.spaceShare) * 100)}% of truck, charged ${Math.round(Number(b.chargedSpaceShare) * 100)}%`;
-    const time = `${Math.round(q.durationMinutes / 6) / 10} h${Number(b.delayHours) ? `, ${b.delayHours} h delay ${n(b.delayCostKobo)}` : ''}${Number(b.overnightStops) ? `, ${b.overnightStops} night(s) ${n(b.overnightAllowanceKobo)}` : ''}`;
+    const time = `${Math.round(q.durationMinutes / 6) / 10} h${Number(b.overnightStops) ? `, ${b.overnightStops} night(s) on the road (not charged)` : ''}`;
     process.stdout.write(`EXAMPLE | ${name} | ${share} | ${time} | customer ${n(q.quotedPriceKobo)} | carrier ${n(b.carrierCostKobo)} (fuel ${n(b.fuelCostKobo)} for ${b.fuelLitres} L ${b.fuelType}, running ${n(b.operatingCostKobo)}, base ${n(b.baseFareKobo)}${Number(b.minimumFareAdjustmentKobo) ? `, minimum-fare top-up ${n(b.minimumFareAdjustmentKobo)}` : ''}) | Trako ${n(b.commissionKobo)}\n`);
     expect(Number(b.carrierCostKobo) + Number(b.commissionKobo)).toBe(q.quotedPriceKobo);
   });

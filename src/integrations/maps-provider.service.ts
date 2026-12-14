@@ -119,10 +119,8 @@ const ROAD_FACTOR = 1.29;
 // Anything further, however short, is priced on its own distance (the minimum fare still applies).
 const SAME_PLACE_METRES = 50;
 // Trucks drive about this many hours a day; longer trips stop overnight (night driving is
-// avoided on Nigerian highways for safety).
+// avoided on Nigerian highways for safety). Shown as days on the road; never priced.
 const DRIVING_HOURS_PER_DAY = 10;
-// Most hours of traffic delay one quote can charge, so a bad live-route answer cannot run away.
-const MAX_DELAY_HOURS = 12;
 type TruckPricingProfile = {
   label: string;
   capacityTons: number;
@@ -354,18 +352,19 @@ export class MapsProviderService {
     const minimumSpaceShare = Math.min(100, Math.max(10, adjustments.pricingMinimumSpaceSharePercent)) / 100;
     const chargedSpaceShare = Math.max(minimumSpaceShare, spaceShare);
 
-    // TRIP TIME. Live routes give car times; a loaded truck is never faster than its own pace.
-    // Hours beyond that pace are traffic delay; trips over a day's driving stop overnight.
+    // TRIP TIME, for the estimate only. Live routes give car times; a loaded truck is never
+    // faster than its own pace. Trips over a day's driving stop overnight. Neither traffic nor
+    // night driving changes the price (owner decision 14 Dec 2026): it is fixed by the route's
+    // distance, and drivers raise trip problems with admin or through a dispute.
     const paceHours = distanceKm / profile.averageSpeedKmh;
     const routeHours = roadRoute ? roadRoute.durationMinutes / 60 : 0;
     const tripHours = Math.max(paceHours, routeHours);
-    const delayHours = Math.min(MAX_DELAY_HOURS, Math.max(0, routeHours - paceHours));
     const overnightStops = Math.max(0, Math.ceil(tripHours / DRIVING_HOURS_PER_DAY) - 1);
     const durationMinutes = Math.max(5, Math.round(tripHours * 60));
 
-    // What the whole trip costs the truck: base fare (getting to the pickup, loading, waiting)
-    // + fuel at today's pump price (more the fuller the truck, plus the empty share of the
-    // drive back) + running costs per km + time lost in traffic.
+    // What the whole trip costs the truck: base fare (getting to the pickup; loading and
+    // offloading are the driver's job and included) + fuel at today's pump price (more the
+    // fuller the truck, plus the empty share of the drive back) + running costs per km.
     const distancePricing = this.distancePricing(distanceKm);
     const fuelPriceNgn = profile.fuel === 'PETROL' ? adjustments.pricingPetrolPriceNgn : adjustments.pricingDieselPriceNgn;
     const litresPer100Km = profile.litresPer100KmEmpty + (profile.litresPer100KmLoaded - profile.litresPer100KmEmpty) * loadFactor;
@@ -373,32 +372,28 @@ export class MapsProviderService {
     const fuelLitres = (distanceKm * litresPer100Km) / 100 + (distanceKm * emptyReturnShare * profile.litresPer100KmEmpty) / 100;
     const fuelCostNgn = Math.round(fuelLitres * fuelPriceNgn);
     const operatingNgn = Math.round(distanceKm * profile.operatingPerKmNgn * distancePricing.multiplier);
-    const delayCostNgn = Math.round(delayHours * adjustments.pricingDelayPerHourNgn * profile.driverPayScale);
-    const overnightNgn = Math.round(overnightStops * adjustments.pricingOvernightAllowanceNgn * profile.driverPayScale);
     const tollAllowanceNgn = adjustments.pricingTollAllowanceNgn;
-    // A part load pays its charged share of the truck's trip; tolls and overnight stops are per
-    // trip and paid in full.
+    // A part load pays its charged share of the truck's trip; tolls are per trip and paid in full.
     const baseFareShareNgn = Math.round(profile.baseFareNgn * chargedSpaceShare);
     const linehaulShareNgn = Math.round((fuelCostNgn + operatingNgn) * chargedSpaceShare);
-    const delayShareNgn = Math.round(delayCostNgn * chargedSpaceShare);
-    const preSurgeSubtotalNgn = baseFareShareNgn + linehaulShareNgn + delayShareNgn + overnightNgn + tollAllowanceNgn;
+    const preSurgeSubtotalNgn = baseFareShareNgn + linehaulShareNgn + tollAllowanceNgn;
     const demandSurgeNgn = Math.round(preSurgeSubtotalNgn * (adjustments.pricingDemandSurgePercent / 100));
     const tripCostNgn = preSurgeSubtotalNgn + demandSurgeNgn;
-    // The carrier never gets less than the class minimum fare, nor less than the trip's fuel,
-    // tolls and overnight allowance: the truck makes the whole journey for this one load.
-    // Trako's commission is added on top; the customer sees one total.
-    const carrierFloorNgn = Math.max(profile.minimumFareNgn, fuelCostNgn + tollAllowanceNgn + overnightNgn);
+    // The carrier never gets less than the class minimum fare, nor less than the trip's fuel and
+    // tolls: the truck makes the whole journey for this one load. Trako's commission is added
+    // on top; the customer sees one total.
+    const carrierFloorNgn = Math.max(profile.minimumFareNgn, fuelCostNgn + tollAllowanceNgn);
     const carrierNgn = Math.max(carrierFloorNgn, tripCostNgn);
     const minimumFareAdjustmentNgn = carrierNgn - tripCostNgn;
     const commissionPercent = Math.min(30, Math.max(0, adjustments.fee));
     const commissionNgn = Math.round(carrierNgn * (commissionPercent / 100));
     const quotedPriceKobo = (carrierNgn + commissionNgn) * 100;
     // A hired driver's pay when the truck belongs to someone else, who gets the rest of the
-    // carrier amount (fuel, truck costs): trip allowance + per km, plus every overnight
-    // allowance. Never more than the carrier amount minus fuel, so the owner always gets the
-    // fuel money back. A driver on their own truck gets the whole amount.
+    // carrier amount (fuel, truck costs): trip allowance + per km. Never more than the carrier
+    // amount minus fuel, so the owner always gets the fuel money back. A driver on their own
+    // truck gets the whole amount.
     const hiredDriverPayNgn = Math.max(0, Math.min(
-      Math.round((adjustments.pricingDriverTripAllowanceNgn + distanceKm * adjustments.pricingDriverPayPerKmNgn) * profile.driverPayScale) + overnightNgn,
+      Math.round((adjustments.pricingDriverTripAllowanceNgn + distanceKm * adjustments.pricingDriverPayPerKmNgn) * profile.driverPayScale),
       carrierNgn - fuelCostNgn,
     ));
     const roundedDistanceKm = Number(distanceKm.toFixed(1));
@@ -430,11 +425,9 @@ export class MapsProviderService {
         fuelSurchargeKobo: 0,
         tollAllowanceKobo: tollAllowanceNgn * 100,
         demandSurgeKobo: demandSurgeNgn * 100,
+        // Estimate only: neither changes the price.
         tripHours: Number(tripHours.toFixed(2)),
-        delayHours: Number(delayHours.toFixed(2)),
-        delayCostKobo: delayShareNgn * 100,
         overnightStops,
-        overnightAllowanceKobo: overnightNgn * 100,
         operatingPerKmKobo: profile.operatingPerKmNgn * 100,
         roadFactor: roadRoute ? 1 : ROAD_FACTOR,
         routeSource: liveRoute ? 'google_routes' : osmRoute ? 'osrm_road_route' : 'coordinate_factor',
