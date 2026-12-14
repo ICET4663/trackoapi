@@ -325,6 +325,7 @@ describe('DataService driver workflow collections', () => {
           shipment: {
             id: 'next-shipment', reference: 'TRK-NEXT-1', pickupLabel: 'Lagos', destinationLabel: 'Abuja',
             cargoDescription: 'Rice', quotedPriceKobo: 100_000, distanceKm: 500, durationMinutes: 600,
+            quantity: '400 bags (50 kg)', cargoVolumeM3: 28,
             status: 'DRIVER_ASSIGNED',
           },
           vehicle: { plateNumber: 'TRK-DRV-01' },
@@ -342,6 +343,10 @@ describe('DataService driver workflow collections', () => {
       id: 'offer-1',
       queued: true,
       queuedBehindShipment: 'TRK-ACTIVE-1',
+      // What to count at pickup; no weight was given.
+      quantity: '400 bags (50 kg)',
+      cargoVolumeM3: 28,
+      cargoWeightKg: null,
     });
     expect(result[0].expiresAt).toBeUndefined();
   });

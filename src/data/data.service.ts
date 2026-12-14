@@ -211,6 +211,10 @@ export class DataService {
             originCoordinates: this.coordinates(assignment.shipment.pickupLatitude, assignment.shipment.pickupLongitude),
             destinationCoordinates: this.coordinates(assignment.shipment.destinationLatitude, assignment.shipment.destinationLongitude),
             cargo: assignment.shipment.cargoDescription,
+            // What to count at pickup, as the customer booked it (Dec 2026: loads are booked by item count).
+            quantity: assignment.shipment.quantity ?? null,
+            cargoVolumeM3: assignment.shipment.cargoVolumeM3 ?? null,
+            cargoWeightKg: assignment.shipment.cargoWeightKg ?? null,
             price: this.formatMoney(assignment.shipment.quotedPriceKobo),
             quotedPriceKobo: assignment.shipment.quotedPriceKobo,
             status: assignment.status,
