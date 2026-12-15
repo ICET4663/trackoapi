@@ -39,6 +39,19 @@ const ceilNaira = (kobo: number) => Math.ceil(kobo / 100) * 100;
 const floorNaira = (kobo: number) => Math.floor(kobo / 100) * 100;
 
 /**
+ * Running cost of a size-priced quote (December 2026): the load's share of the base fare and
+ * linehaul (fuel and running cost) plus tolls, but never less than the whole trip's fuel and
+ * tolls, since the truck makes the full journey for the load. Such quotes list fuel and running
+ * cost for the whole truck, so adding those up overstated a part load's cost up to the quoted
+ * pay, and drivers could only ask for more. Null for older quotes without a linehaul.
+ */
+function sizedRunningCost(parts: Record<string, unknown>) {
+  const [base, linehaul, fuel, tolls] = ['baseFareKobo', 'linehaulKobo', 'fuelCostKobo', 'tollAllowanceKobo'].map((key) => toNumber(parts[key]));
+  if (base === null || linehaul === null || tolls === null) return null;
+  return Math.max(base + linehaul + tolls, (fuel ?? 0) + tolls);
+}
+
+/**
  * Reads the commission and running cost from a signed quote's breakdown. Returns null for a
  * quote without them (signed before 6 November), which then cannot take a proposal.
  */
@@ -53,7 +66,7 @@ export function quotePartsFrom(totalKobo: number | null | undefined, breakdown: 
   const commissionRate = rate !== null && rate >= 0 && rate < 1 ? rate : commissionKobo / carrierKobo;
 
   const pieces = ['baseFareKobo', 'fuelCostKobo', 'operatingCostKobo', 'tollAllowanceKobo'].map((key) => toNumber(parts[key]));
-  const runningFromPieces = pieces.every((piece) => piece !== null) ? pieces.reduce<number>((sum, piece) => sum + (piece ?? 0), 0) : null;
+  const runningFromPieces = sizedRunningCost(parts) ?? (pieces.every((piece) => piece !== null) ? pieces.reduce<number>((sum, piece) => sum + (piece ?? 0), 0) : null);
   const runningFallback = carrierKobo - (toNumber(parts.minimumFareAdjustmentKobo) ?? 0) - (toNumber(parts.demandSurgeKobo) ?? 0);
   const runningCostKobo = Math.max(0, Math.min(carrierKobo, runningFromPieces ?? runningFallback));
   const driverPay = toNumber(parts.hiredDriverPayKobo);

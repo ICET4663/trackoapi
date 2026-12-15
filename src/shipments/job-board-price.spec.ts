@@ -38,6 +38,34 @@ describe('job board price rules', () => {
     expect(proposalBounds(parts, 0)).toBeNull();
   });
 
+  it('reads a part load\'s running cost from its share, not the whole truck\'s fuel and running cost', () => {
+    // Live quote 15 Dec, flatbed Ikeja to Ibadan, 400 bags (51% of the truck): trip pay NGN 121,733.
+    // The breakdown lists the whole truck's fuel (NGN 66,000) and running cost (NGN 60,000).
+    const partLoad = {
+      carrierCostKobo: 12_173_300, commissionKobo: 1_217_300, commissionRate: 0.1,
+      baseFareKobo: 2_545_000, linehaulKobo: 6_413_000, fuelCostKobo: 6_600_000, operatingCostKobo: 6_000_000,
+      tollAllowanceKobo: 300_000, minimumFareAdjustmentKobo: 0, demandSurgeKobo: 2_915_300,
+    };
+    const part = quotePartsFrom(13_390_600, partLoad)!;
+    // Share: 25,450 + 64,130 + 3,000 = NGN 92,580 (the whole-truck pieces made it NGN 151,450,
+    // above the pay, so the floor was the quoted pay itself).
+    expect(part.runningCostKobo).toBe(9_258_000);
+    expect(proposalBounds(part, 30)).toEqual({ minCarrierKobo: 9_258_000, maxCarrierKobo: 15_825_200 });
+
+    // A small share is still floored at the whole trip's fuel and tolls: NGN 69,000.
+    const small = quotePartsFrom(13_390_600, { ...partLoad, baseFareKobo: 500_000, linehaulKobo: 1_200_000 })!;
+    expect(small.runningCostKobo).toBe(6_900_000);
+  });
+
+  it('reads a 6 November whole-truck quote the same as before (its linehaul is the whole fuel and running cost)', () => {
+    const wholeTruck = {
+      carrierCostKobo: 20_000_000, commissionKobo: 2_000_000, commissionRate: 0.1,
+      baseFareKobo: 2_500_000, linehaulKobo: 12_600_000, fuelCostKobo: 6_600_000, operatingCostKobo: 6_000_000,
+      tollAllowanceKobo: 300_000, minimumFareAdjustmentKobo: 0, demandSurgeKobo: 0,
+    };
+    expect(quotePartsFrom(22_000_000, wholeTruck)!.runningCostKobo).toBe(2_500_000 + 6_600_000 + 6_000_000 + 300_000);
+  });
+
   it('adds Trako commission at the quote rate, in whole naira', () => {
     expect(priceForCarrier(parts, 23_000_050)).toEqual({ carrierKobo: 23_000_100, commissionKobo: 2_300_000, totalKobo: 25_300_100 });
   });
