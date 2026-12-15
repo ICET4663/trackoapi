@@ -39,7 +39,7 @@ describe('job board price rules', () => {
   });
 
   it('reads a part load\'s running cost from its share, not the whole truck\'s fuel and running cost', () => {
-    // Live quote 15 Dec, flatbed Ikeja to Ibadan, 400 bags (51% of the truck): trip pay NGN 121,733.
+    // Example with a demand surge set: a part load (about half the truck), trip pay NGN 121,733.
     // The breakdown lists the whole truck's fuel (NGN 66,000) and running cost (NGN 60,000).
     const partLoad = {
       carrierCostKobo: 12_173_300, commissionKobo: 1_217_300, commissionRate: 0.1,
