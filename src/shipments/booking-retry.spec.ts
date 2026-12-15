@@ -2,7 +2,9 @@ import { BadRequestException, ConflictException, InternalServerErrorException } 
 import { ShipmentsService } from './shipments.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { NotificationsService } from '../notifications/notifications.service';
-import type { MapsProviderService } from '../integrations/maps-provider.service';
+import { MapsProviderService } from '../integrations/maps-provider.service';
+import type { ConfigService } from '@nestjs/config';
+import type { RateLimitService } from '../auth/rate-limit.service';
 
 // A booking whose response was lost on a bad connection used to create a second shipment
 // when the customer tapped "try again", and a booking with no addresses at all was saved
@@ -29,14 +31,14 @@ describe('ShipmentsService.create booking safety', () => {
     } as unknown as PrismaService;
     const notifications = { create: jest.fn().mockResolvedValue(undefined) } as unknown as NotificationsService;
     const mapsProvider = {
-      routeEstimate: jest.fn().mockResolvedValue({ quotedPriceKobo: 10_000_000, distanceKm: 122, durationMinutes: 120, pricingVersion: 'v1', quoteValidMinutes: 30, pricingBreakdown: {} }),
+      assertCountedLoad: jest.fn(), routeEstimate: jest.fn().mockResolvedValue({ quotedPriceKobo: 10_000_000, distanceKm: 122, durationMinutes: 120, pricingVersion: 'v1', quoteValidMinutes: 30, pricingBreakdown: {} }),
     } as unknown as MapsProviderService;
     const service = new ShipmentsService(prisma, notifications, mapsProvider);
     const internals = service as unknown as Record<string, jest.Mock>;
     jest.spyOn(internals, 'recordQuoteSnapshot' as never).mockResolvedValue(undefined as never);
     jest.spyOn(internals, 'createEscrowRecord' as never).mockResolvedValue({ id: 'esc-1' } as never);
     const get = jest.spyOn(service, 'get').mockResolvedValue({ id: 'shp-existing' } as never);
-    return { service, shipmentCreate, executeRawUnsafe, get };
+    return { service, shipmentCreate, executeRawUnsafe, queryRawUnsafe, mapsProvider: mapsProvider as unknown as Record<string, jest.Mock>, get };
   }
 
   it('refuses a booking without a pickup or destination address', async () => {
@@ -45,6 +47,27 @@ describe('ShipmentsService.create booking safety', () => {
     await expect(service.create('cust-1', { cargoType: 'Rice' } as never)).rejects.toBeInstanceOf(BadRequestException);
     await expect(service.create('cust-1', { origin: 'Lagos', destination: '   ' })).rejects.toBeInstanceOf(BadRequestException);
     expect(shipmentCreate).not.toHaveBeenCalled();
+  });
+
+  it('refuses an item count booked on a smaller share of the truck, before pricing, saving or holding the retry key', async () => {
+    const { service, shipmentCreate, queryRawUnsafe, mapsProvider } = buildService();
+    const pricing = new MapsProviderService({ get: () => undefined } as unknown as ConfigService, {} as PrismaService, {} as RateLimitService);
+    mapsProvider.assertCountedLoad.mockImplementation(pricing.assertCountedLoad.bind(pricing));
+
+    await expect(service.create('cust-1', { ...booking, quantity: '600 bags (50 kg)', truckType: 'Flatbed', volumeM3: 13.8 } as never))
+      .rejects.toThrow('600 bags (50 kg) take about 42 cubic metres, more than the 13.8 in this quote.');
+    expect(mapsProvider.routeEstimate).not.toHaveBeenCalled();
+    expect(shipmentCreate).not.toHaveBeenCalled();
+    expect(queryRawUnsafe.mock.calls.some(([sql]) => String(sql).includes('insert into "ShipmentBookingKey"'))).toBe(false);
+  });
+
+  it('frees the retry key when the quote is refused, so booking again after a new quote works', async () => {
+    const { service, shipmentCreate, executeRawUnsafe, mapsProvider } = buildService();
+    mapsProvider.routeEstimate.mockRejectedValueOnce(new BadRequestException('This quote has expired. Request a new quote.'));
+
+    await expect(service.create('cust-1', booking)).rejects.toThrow('This quote has expired.');
+    expect(shipmentCreate).not.toHaveBeenCalled();
+    expect(executeRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('delete from "ShipmentBookingKey"'), 'cust-1', 'attempt-1');
   });
 
   it('books once and links the retry key to the new shipment', async () => {

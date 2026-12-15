@@ -136,7 +136,7 @@ describe('ShipmentsService.create is actually gated by the maintenanceMode platf
       shipment: { create: shipmentCreate },
     } as unknown as PrismaService;
     const notifications = {} as unknown as NotificationsService;
-    const mapsProvider = { routeEstimate: jest.fn() } as unknown as MapsProviderService;
+    const mapsProvider = { assertCountedLoad: jest.fn(), routeEstimate: jest.fn() } as unknown as MapsProviderService;
     const service = new ShipmentsService(prisma, notifications, mapsProvider);
     return { service, findUnique, shipmentCreate, queryRawUnsafe };
   }
@@ -725,7 +725,7 @@ describe('ShipmentsService core shipment CRUD never fakes success on failure', (
     const prisma = { ...prismaOverrides } as unknown as PrismaService;
     const notifications = { create: jest.fn().mockResolvedValue(undefined) } as unknown as NotificationsService;
     const mapsProvider = {
-      routeEstimate: jest.fn().mockResolvedValue({
+      assertCountedLoad: jest.fn(), routeEstimate: jest.fn().mockResolvedValue({
         quotedPriceKobo: 24_000_000, distanceKm: 750, durationMinutes: 600,
         pricingVersion: 'v1', quoteValidMinutes: 30, pricingBreakdown: {},
       }),

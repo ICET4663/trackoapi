@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
+import { countedLoad } from './cargo-packaging';
 import { PRICING_SETTING_DEFAULTS, PRICING_VERSION } from './pricing-settings';
 import { RateLimitService } from '../auth/rate-limit.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -486,6 +487,29 @@ export class MapsProviderService {
       throw new BadRequestException('This quote is invalid. Request a new quote.');
     }
     return { ...payload.quote, quoteExpiresAt: payload.expiresAt, quoteToken: token };
+  }
+
+  // A booking's item count must match the size it was quoted for. The app works the size out
+  // from the count ("400 bags (50 kg)" is 28 m³), but a request could book the count on a
+  // smaller, cheaper share of the truck, or on a truck it does not fit or overloads.
+  // Loose cargo ("1 truckload", sand, machinery) has no count to check.
+  assertCountedLoad(quantity: string | null | undefined, input: RouteEstimateInput) {
+    const counted = countedLoad(quantity);
+    if (!counted) return;
+    const profile = this.truckProfile(input.truckType, {});
+    const items = `${counted.count.toLocaleString('en-NG')} ${counted.plural}`;
+    const declaredVolume = Number(input.volumeM3) || 0;
+    const declaredWeight = Number(input.weightTons) || 0;
+    if (counted.volumeM3 > profile.capacityM3) {
+      throw new BadRequestException(`${items} take about ${Number(counted.volumeM3.toFixed(1))} cubic metres, more than a ${profile.label} holds (${profile.capacityM3}). Choose a larger truck or move fewer items.`);
+    }
+    if (!(declaredWeight > 0) && counted.weightTons > profile.capacityTons) {
+      throw new BadRequestException(`${items} weigh about ${Number(counted.weightTons.toFixed(1))} tons; a ${profile.label} carries up to ${profile.capacityTons}. Choose a larger truck or move fewer items.`);
+    }
+    // The app rounds the size to 0.1 m³, so allow that much.
+    if (declaredVolume > 0 && declaredVolume + 0.06 < counted.volumeM3) {
+      throw new BadRequestException(`${items} take about ${Number(counted.volumeM3.toFixed(1))} cubic metres, more than the ${declaredVolume} in this quote. Request a new quote for the full load.`);
+    }
   }
 
   // Refuses a quote that cannot be a real trip, before anything is priced: a missing or

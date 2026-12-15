@@ -150,6 +150,14 @@ export class ShipmentsService {
     }
   }
 
+  private async freeBookingKey(customerId: string, clientRequestId: string) {
+    await this.prisma.$executeRawUnsafe(
+      'delete from "ShipmentBookingKey" where "customerId" = $1 and "clientRequestId" = $2 and "shipmentId" is null',
+      customerId,
+      clientRequestId,
+    ).catch(() => undefined);
+  }
+
   async create(customerId: string, dto: CreateShipmentDto) {
     await this.assertNotInMaintenanceMode();
     await this.assertCustomerCanCreateShipment(customerId);
@@ -157,17 +165,6 @@ export class ShipmentsService {
     const hasText = (...values: Array<string | undefined>) => values.some((value) => typeof value === 'string' && value.trim().length > 0);
     if (!hasText(dto.pickupAddress, dto.pickupLabel, dto.origin) || !hasText(dto.destinationAddress, dto.destinationLabel, dto.destination)) {
       throw new BadRequestException('A pickup and a destination address are required.');
-    }
-
-    const clientRequestId = dto.clientRequestId?.trim() || undefined;
-    if (clientRequestId) {
-      const claim = await this.claimBookingKey(customerId, clientRequestId).catch(() => {
-        throw new InternalServerErrorException('Could not create this shipment. Please try again.');
-      });
-      if (!claim.claimed) {
-        if (claim.shipmentId) return this.get(claim.shipmentId, customerId, 'CUSTOMER');
-        throw new ConflictException('This booking is still being created. Check your shipments in a moment before trying again.');
-      }
     }
 
     const normalized = this.normalizeShipmentDto(dto);
@@ -183,9 +180,33 @@ export class ShipmentsService {
       weightTons: normalized.weightTons,
       volumeM3: normalized.cargoVolumeM3,
     };
-    const quote = dto.quoteToken
-      ? this.mapsProvider.verifyQuoteToken(dto.quoteToken, quoteInput)
-      : await this.mapsProvider.routeEstimate(quoteInput);
+    // Checked before the retry key is claimed, so a refused count leaves the customer free to
+    // fix it and book again at once.
+    this.mapsProvider.assertCountedLoad(normalized.quantity, quoteInput);
+
+    const clientRequestId = dto.clientRequestId?.trim() || undefined;
+    if (clientRequestId) {
+      const claim = await this.claimBookingKey(customerId, clientRequestId).catch(() => {
+        throw new InternalServerErrorException('Could not create this shipment. Please try again.');
+      });
+      if (!claim.claimed) {
+        if (claim.shipmentId) return this.get(claim.shipmentId, customerId, 'CUSTOMER');
+        throw new ConflictException('This booking is still being created. Check your shipments in a moment before trying again.');
+      }
+    }
+
+    // A refused quote (expired, changed, same place) frees the booking key: the app sends the
+    // same key when the customer refreshes the quote and books again, which used to be told
+    // "still being created" for two minutes.
+    let quote: Awaited<ReturnType<MapsProviderService['routeEstimate']>>;
+    try {
+      quote = dto.quoteToken
+        ? this.mapsProvider.verifyQuoteToken(dto.quoteToken, quoteInput)
+        : await this.mapsProvider.routeEstimate(quoteInput);
+    } catch (error) {
+      if (clientRequestId) await this.freeBookingKey(customerId, clientRequestId);
+      throw error;
+    }
 
     // This used to catch ANY failure of the real insert/escrow/media creation below -
     // including a genuine DB outage or a bug in one of those steps - and return a
@@ -268,13 +289,7 @@ export class ShipmentsService {
       });
     } catch (error) {
       // Free the booking key so the customer's retry can book again.
-      if (clientRequestId) {
-        await this.prisma.$executeRawUnsafe(
-          'delete from "ShipmentBookingKey" where "customerId" = $1 and "clientRequestId" = $2 and "shipmentId" is null',
-          customerId,
-          clientRequestId,
-        ).catch(() => undefined);
-      }
+      if (clientRequestId) await this.freeBookingKey(customerId, clientRequestId);
       this.logger.error(`create() failed to save shipment for customer ${customerId}: ${this.errorMessage(error)}`);
       throw internalError(`Could not create this shipment.`, error);
     }
