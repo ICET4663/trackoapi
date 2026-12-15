@@ -881,6 +881,8 @@ describe('SettingsService fleet assignments', () => {
     expect(executeRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('update "FleetInvite" set "status" = $2'), 'invite-1', 'ACCEPTED');
     expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({
       userId: 'owner-1', title: 'Truck invite accepted', body: 'Ada Driver accepted your invite and now drives LAG-1.',
+      // The Trucks tab shows who drives each truck (truck documents do not).
+      actionUrl: '/owner/trucks',
     }));
   });
 

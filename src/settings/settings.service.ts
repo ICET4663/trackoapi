@@ -3013,7 +3013,7 @@ export class SettingsService {
         userId: vehicle.ownerId,
         title: ownerNotice?.title ?? 'Driver assigned to your truck',
         body: ownerNotice?.body ?? `${assignedBy} assigned a driver to ${updated.plateNumber}.`,
-        tone: 'INFO', entity: 'Vehicle', entityId: updated.id, actionUrl: `/owner/vehicle-documents/${updated.id}`,
+        tone: 'INFO', entity: 'Vehicle', entityId: updated.id, actionUrl: '/owner/trucks',
       }),
       ...leaving.map((previous) => this.notifications.create({
         userId: previous.ownerId, title: 'Driver moved to another truck',
