@@ -790,6 +790,29 @@ describe('SettingsService fleet assignments', () => {
     expect(notificationsCreate).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner-9', title: 'Driver moved to another truck' }));
   });
 
+  it('a driver put back on their own truck gets "Truck assigned" only, no owner notices about themselves', async () => {
+    const vehicleFindUnique = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', ownerId: 'driver-1', documents: readyDocuments });
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const update = jest.fn().mockResolvedValue({ id: 'vehicle-1', plateNumber: 'LAG-1', assignedDriverId: 'driver-1' });
+    // They leave someone else's truck (owner-9 is told) and one of their own (nobody to tell).
+    const findMany = jest.fn().mockResolvedValue([
+      { id: 'vehicle-9', plateNumber: 'OLD-9', ownerId: 'owner-9' },
+      { id: 'vehicle-8', plateNumber: 'OWN-8', ownerId: 'driver-1' },
+    ]);
+    const transaction = jest.fn(async (_ops: unknown[]) => [await updateMany(), await update()]);
+    const { service, notificationsCreate } = buildService({
+      vehicle: { findUnique: vehicleFindUnique, updateMany, update, findMany },
+      user: { findUnique: jest.fn().mockResolvedValue(verifiedDriver) },
+      $transaction: transaction,
+    });
+
+    await service.assignDriverToVehicle('vehicle-1', 'driver-1');
+
+    const calls = (notificationsCreate as jest.Mock).mock.calls.map(([input]) => input as { userId: string; title: string });
+    expect(calls.filter((call) => call.userId === 'driver-1').map((call) => call.title)).toEqual(['Truck assigned']);
+    expect(calls).toContainEqual(expect.objectContaining({ userId: 'owner-9', title: 'Driver moved to another truck' }));
+  });
+
   it('does not move a driver away from the truck attached to a live shipment', async () => {
     const vehicleFindUnique = jest.fn().mockResolvedValue({ id: 'vehicle-2', plateNumber: 'ABJ-2', ownerId: 'owner-1', documents: readyDocuments });
     const userFindUnique = jest.fn().mockResolvedValue(verifiedDriver);

@@ -3009,13 +3009,14 @@ export class SettingsService {
         body: `You've been assigned to drive ${updated.plateNumber}. You can now receive shipment offers.`,
         tone: 'SUCCESS', entity: 'Vehicle', entityId: updated.id, actionUrl: '/driver/jobs',
       }),
-      this.notifications.create({
+      // A driver on their own truck already got "Truck assigned"; no owner notice about themselves.
+      vehicle.ownerId === driverId ? Promise.resolve(null) : this.notifications.create({
         userId: vehicle.ownerId,
         title: ownerNotice?.title ?? 'Driver assigned to your truck',
         body: ownerNotice?.body ?? `${assignedBy} assigned a driver to ${updated.plateNumber}.`,
         tone: 'INFO', entity: 'Vehicle', entityId: updated.id, actionUrl: '/owner/trucks',
       }),
-      ...leaving.map((previous) => this.notifications.create({
+      ...leaving.filter((previous) => previous.ownerId !== driverId).map((previous) => this.notifications.create({
         userId: previous.ownerId, title: 'Driver moved to another truck',
         body: `${driverName} now drives another truck, so ${previous.plateNumber} has no driver.`,
         tone: 'WARNING', entity: 'Vehicle', entityId: previous.id, actionUrl: '/owner/drivers',
