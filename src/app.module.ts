@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { StorageLinksInterceptor } from './common/storage-links.interceptor';
 import { AuthModule } from './auth/auth.module';
 import { CommunicationModule } from './communication/communication.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
@@ -50,6 +51,8 @@ import { UsersModule } from './users/users.module';
     { provide: APP_GUARD, useClass: RolesGuard },
     // After the two above: needs the signed-in user.
     { provide: APP_GUARD, useClass: UserRateLimitGuard },
+    // Replies carry expiring file links, never the permanent storage address.
+    { provide: APP_INTERCEPTOR, useClass: StorageLinksInterceptor },
   ],
 })
 export class AppModule {}
