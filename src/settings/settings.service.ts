@@ -2367,6 +2367,8 @@ export class SettingsService {
          "updatedAt" timestamp(3) not null default current_timestamp
        )`,
     );
+    // The API role owns the table and bypasses RLS; with no policies, Supabase's public roles get nothing.
+    await this.prisma.$executeRawUnsafe('alter table "VehicleExpense" enable row level security');
     await this.prisma.$executeRawUnsafe('create index if not exists "VehicleExpense_vehicleId_serviceDate_idx" on "VehicleExpense"("vehicleId", "serviceDate")');
     await this.prisma.$executeRawUnsafe('create index if not exists "VehicleExpense_ownerId_idx" on "VehicleExpense"("ownerId")');
   }

@@ -308,10 +308,14 @@ export class ShipmentsService {
          "createdAt" timestamp(3) not null default current_timestamp,
          primary key ("customerId", "clientRequestId")
        )`,
-    ).then(() => undefined).catch((error) => {
-      this.bookingKeysReady = undefined;
-      throw error;
-    });
+    )
+      // The API role owns the table and bypasses RLS; with no policies, Supabase's public roles get nothing.
+      .then(() => this.prisma.$executeRawUnsafe('alter table "ShipmentBookingKey" enable row level security'))
+      .then(() => undefined)
+      .catch((error) => {
+        this.bookingKeysReady = undefined;
+        throw error;
+      });
     return this.bookingKeysReady;
   }
 

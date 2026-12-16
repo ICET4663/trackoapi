@@ -68,6 +68,8 @@ export function ensureJobRequestTable(prisma: PrismaService) {
          "decidedAt" timestamp(3)
        )`,
     );
+    // The API role owns the table and bypasses RLS; with no policies, Supabase's public roles get nothing.
+    await prisma.$executeRawUnsafe('alter table "JobRequest" enable row level security');
     await prisma.$executeRawUnsafe(
       `create unique index if not exists "JobRequest_shipment_driver" on "JobRequest"("shipmentId", "driverId")`,
     );
