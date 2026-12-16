@@ -28,3 +28,25 @@ describe('privacy processor and media disclosures', () => {
     expect(findLegalDocument('privacy-policy')).toBe(privacy);
   });
 });
+
+describe('terms match the payment rules the API enforces', () => {
+  const terms = findLegalDocument('terms')!;
+  const text = terms.sections.map(section => section.body).join(' ');
+  it('says the hold is Trako\'s own, not a regulated escrow account', () => {
+    expect(text).toContain('Trako holds that payment in its own Paystack balance');
+    expect(text).toContain('not a regulated escrow or trust account');
+  });
+  it('describes release after proof of delivery and the release window', () => {
+    expect(text).toContain('only after proof of delivery');
+    expect(text).toContain('currently 3 days after delivery');
+  });
+  it('states the full refund on cancellation before pickup', () => {
+    const cancel = terms.sections.find(section => section.heading === 'Cancellations and refunds')!;
+    expect(cancel.body).toContain('cancelled before pickup is refunded in full, with no fee');
+    expect(cancel.body).toContain('After pickup, refunds are made only through the dispute process');
+  });
+  it('prices by distance and space, never by traffic', () => {
+    expect(text).toContain('Traffic and night driving do not change the price');
+    expect(text).not.toMatch(/vehicle class and load/);
+  });
+});

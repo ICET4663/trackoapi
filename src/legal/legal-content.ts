@@ -11,7 +11,7 @@
 export const LEGAL_COMPANY_NAME = 'Trako Logistics';
 // Owner's choice (15 October): the one monitored support inbox.
 export const LEGAL_SUPPORT_EMAIL = 'adetolaelemide517@gmail.com';
-export const LEGAL_LAST_UPDATED = 'October 27, 2026';
+export const LEGAL_LAST_UPDATED = 'December 16, 2026';
 
 export type LegalSection = { heading: string; body: string };
 
@@ -95,8 +95,12 @@ export const LEGAL_DOCUMENTS: LegalDocument[] = [
         body: 'Customers must complete identity verification before creating a shipment or funding escrow. Drivers and truck owners must additionally verify a driver licence and vehicle documents before accepting or being assigned loads. Trako may pause or reject verification and may re-review it at any time.',
       },
       {
-        heading: 'Shipments, payments and escrow',
-        body: 'Quotes are calculated by Trako from route, vehicle class and load, and are valid for a limited window. Escrow must be funded through the in-app Paystack flow before a shipment is dispatched. Funds are released to the truck owner/driver after delivery is confirmed and the dispute window passes, or refunded where a dispute is resolved in the customer\'s favour. Features labelled preview or demo are not production financial services.',
+        heading: 'Shipments, prices and payment',
+        body: 'Trako calculates each quote from the route\'s distance, the truck type and the space the load needs; a part load pays for a minimum share of the truck (currently half). Traffic and night driving do not change the price, and loading and offloading by the driver are included. Quotes are valid for a limited window. The customer pays through the in-app Paystack checkout before a shipment is dispatched. Trako holds that payment in its own Paystack balance and records it against the shipment until it is released (shown as "escrow" in the app); this is a hold kept by Trako, not a regulated escrow or trust account held by a third party. Payment is released to the driver or truck owner only after proof of delivery, and then once the customer confirms delivery, a dispute is resolved, or the release window set by Trako (currently 3 days after delivery) passes with no dispute. Drivers and truck owners withdraw released earnings to their own bank account; Trako approves each withdrawal before it is paid. Features labelled preview or demo are not production financial services.',
+      },
+      {
+        heading: 'Cancellations and refunds',
+        body: 'A customer can cancel a shipment until the cargo is picked up. A paid shipment cancelled before pickup is refunded in full, with no fee, to the original payment method through Paystack; how soon the refund appears depends on the customer\'s bank. After pickup, refunds are made only through the dispute process. A payment that has already been released cannot be refunded or disputed.',
       },
       {
         heading: 'Conduct and content',
